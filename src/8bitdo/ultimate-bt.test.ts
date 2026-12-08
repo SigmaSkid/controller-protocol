@@ -4,7 +4,7 @@ import {
   buildUltimateBtReadRequest, buildUltimateBtReportStateRequest, buildUltimateBtDiagnosticRequest,
   buildUltimateBtExitRequest, identifyUltimateBtDevice, parseUltimateBtResponse, parseUltimateBtDiagnostics,
   buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
-  buildUltimateBtWriteRequest, buildUltimateBtCommitRequest,
+  buildUltimateBtWriteRequest, buildUltimateBtCommitRequest, editUltimateBtProfiles,
   parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
   ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED,
   UltimateBtSession, type UltimateBtHidTransport,
@@ -243,4 +243,59 @@ test("exit still sends mode restoration when report-state acknowledgement is los
   await assert.rejects(session.exit(), /ACK timeout/);
   assert.equal(sent, true);
   await session.exit();
+});
+
+function initializedProfileRecord() {
+  const original = new Uint8Array(1940).fill(255);
+  original.set(syntheticRecord());
+  const v = new DataView(original.buffer);
+  for (const off of [116, 152, 176]) v.setUint32(off, ULTIMATE_BT_PROFILE_ENABLED, true);
+  return original;
+}
+test("profile edits preserve unknown bytes, header, macros and extension", () => {
+  const original = initializedProfileRecord(), before = original.slice();
+  const updated = editUltimateBtProfiles(original, [{ profile: 0,
+    mappings: { P1: "A", P2: "L3" }, vibration: { right: 3 },
+    sticks: { left: { start: 5, end: 100 } }, triggers: { right: { start: 20, end: 220 } },
+  }]);
+  assert.deepEqual(original, before);
+  const p = parseUltimateBtConfiguration(updated).profiles[0];
+  assert.equal(p.mappings[18], 0x2000); assert.equal(p.mappings[19], 2);
+  assert.ok(Math.abs(p.vibration.right - 0.6) < 1e-6);
+  assert.deepEqual(p.sticks.left, { start: 5, end: 100 });
+  assert.deepEqual(p.triggers.right, { start: 20, end: 220 });
+  const allowed = new Set([124,125,126,127,156,157,182,183,300,301,302,303,304,305,306,307]);
+  assert.ok(updated.every((byte, i) => byte === before[i] || allowed.has(i)));
+});
+test("profile editor rejects unsupported values and uninitialized sections", () => {
+  const original = initializedProfileRecord();
+  assert.throws(() => editUltimateBtProfiles(original, [{ profile: 1, mappings: { P1: "A" } }]), RangeError);
+  assert.throws(() => editUltimateBtProfiles(original, [{ profile: 0, vibration: { left: 6 } }]), RangeError);
+  assert.throws(() => editUltimateBtProfiles(original, [{ profile: 0, sticks: { left: { start: 70, end: 60 } } }]), RangeError);
+  assert.throws(() => editUltimateBtProfiles(syntheticRecord(), [{ profile: 0, vibration: { left: 1 } }]), RangeError);
+});
+test("general profile writes require the session's own fresh snapshot", async () => {
+  const mock = writableMock(), session = new UltimateBtSession(mock.io, "wired");
+  await assert.rejects(session.writeProfileEdits(mock.original, [{ profile: 0, mappings: { P1: "A" } }]), /fresh configuration/);
+  assert.equal(mock.commands.length, 0);
+  const original = await session.readConfiguration({ extended: true });
+  const updated = await session.writeProfileEdits(original.raw, [{ profile: 0, mappings: { P1: "A" } }]);
+  assert.equal(updated.profiles[0].mappings[18], 0x2000);
+  await assert.rejects(session.writeProfileEdits(original.raw, [{ profile: 0, mappings: { P1: "B" } }]), /fresh configuration/);
+});
+test("general receiver writes use stable session snapshot without an external wired reference", async () => {
+  const mock = writableMock(false, true), session = new UltimateBtSession(mock.io, "receiver");
+  const original = await session.readConfiguration({ receiverWindowsInit: true });
+  const updated = await session.writeProfileEdits(original.raw, [{ profile: 0, mappings: { P1: "A" } }]);
+  assert.equal(updated.profiles[0].mappings[18], 0x2000);
+  assert.equal(mock.committed(), true);
+});
+test("a failed staging operation prevents further writes in the same session", async () => {
+  const mock = writableMock(true), session = new UltimateBtSession(mock.io, "wired");
+  const original = await session.readConfiguration({ extended: true });
+  const edits = [{ profile: 0, mappings: { P1: "A" as const } }];
+  await assert.rejects(session.writeProfileEdits(original.raw, edits), /commit NOT sent/);
+  const count = mock.commands.length;
+  await assert.rejects(session.writeProfileEdits(original.raw, edits), /state uncertain/);
+  assert.equal(mock.commands.length, count);
 });

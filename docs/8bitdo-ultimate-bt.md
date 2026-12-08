@@ -34,14 +34,15 @@ Bluetooth/2.4 GHz switch. Not Ultimate 2, the Xbox-layout Ultimate 2.4G or BLE.
 - Wired diagnostics expose a battery candidate. Charging state, discharge
   behavior, and receiver telemetry are not established. Diagnostic axes are
   eight-bit, not raw Hall sensor readings.
-- Wired firmware 1.11 profile-1 P1 A/B remap has been verified across physical
-  reconnect; the reverse write passed committed readback. Receiver 1.04 write
-  testing remains experimental and requires an independent wired reference.
+- Profile-1 P1 A/B remaps on wired firmware 1.11 and receiver firmware 1.04
+  passed full staged readback, commit and independent wired readback after
+  reconnect. The original mapping was restored and committed. Ordinary
+  mapping edits preserve the opaque record checksum on these firmware versions.
   Both preserve the opaque record checksum and unrelated bytes, check the
   complete accessible record before staging, before committing and afterward.
   Receiver verification uses two snapshots because its CRC is unreliable.
   No calibration, factory reset, firmware modification, gyro, or extended
-  macro/rumble interpretation. Reconnect verification remains necessary.
+  macro/rumble interpretation. Other profile fields require hardware validation.
 
 ## API
 
@@ -50,6 +51,16 @@ Import from `@openmouse/controller-protocol/8bitdo`. The host supplies an
 `UltimateBtSession` serializes operations, validates wired chunk CRCs and
 echoed offset/length/total, and requires two matching initialized receiver
 snapshots. The Bridge and frontend are separate integration steps.
+The lossless `editUltimateBtProfiles` editor accepts mapping, motor level,
+and raw stick/trigger range edits in enabled Windows-mode slots.
+`writeProfileEdits(snapshot.raw, edits)` requires a snapshot from this same
+session (1940 bytes wired, 1652 receiver), supported firmware, fresh baseline
+readback, staged verification, commit and post-commit verification. The
+caller must save the original snapshot before writing. A failed staging or
+commit invalidates further writes in that session. The standalone guarded
+P1 validator retains its independent wired-reference requirement for testing.
+Only P1 A/B changes have been hardware-tested so far; the remaining
+mapping choices, motor and range writes are not yet hardware-validated.
 
 Profile slot flags and mode are decoded separately from the active slot;
 values 3–6 are treated as no custom profile. Output mapping codes are raw
@@ -78,8 +89,8 @@ not proprietary firmware, full captures, serial numbers or personal settings.
 
 ## Experimental wired write validation
 
-Only with explicit `--extended --expect-p1 0x1000 --write-p1 0x2000` (or reverse), wired firmware 1.11, no live diagnostics. A private baseline is saved before writing. Reconnect and validate using `--extended --expect-p1 0x2000` before restoring with the reverse arguments. If any stage fails, do not retry blindly; inspect the saved configuration and packet log. The 1652-byte transfer and commit format match the Windows trace and controller firmware dispatcher; the opaque record checksum is preserved, not recomputed. Wired forward write survived physical reconnect; reverse write passed commit and full readback, with reconnect verification pending.
+Only with explicit `--extended --expect-p1 0x1000 --write-p1 0x2000` (or reverse), wired firmware 1.11, no live diagnostics. A private baseline is saved before writing. Reconnect and validate using `--extended --expect-p1 0x2000` before restoring with the reverse arguments. If any stage fails, do not retry blindly; inspect the saved configuration and packet log. The 1652-byte transfer and commit format match the Windows trace and controller firmware dispatcher; the opaque record checksum is preserved, not recomputed. Wired forward write survived physical reconnect; reverse write passed commit and full readback and the subsequent receiver read matched the saved wired reference.
 
 ## Experimental receiver write validation
 
-Use `--receiver-windows-init --wired-reference FILE --expect-p1 0x1000 --write-p1 0x2000` on receiver firmware 1.04, with the original 1940-byte wired reference from the same controller. The validator compares the complete standard prefix except the volatile active slot. The session checks firmware, requires two matching snapshots at each stage, and does not commit if staged reads disagree. This stricter staging check is not yet hardware-proven over the receiver. Verify persistence on the wired controller before proceeding to further writes. Exit verification polls the USB port even if a report-state ACK was lost; successful re-enumeration does not establish that a failed write was safe.
+Use `--receiver-windows-init --wired-reference FILE --expect-p1 0x1000 --write-p1 0x2000` on receiver firmware 1.04, with the original 1940-byte wired reference from the same controller. The validator compares the complete standard prefix except the volatile active slot. The session checks firmware, requires two matching snapshots at each stage, and does not commit if staged reads disagree. This stricter staging check passed receiver firmware 1.04, and the changed mapping was confirmed through direct wired configuration readback before restoration. Exit verification polls the USB port even if a report-state ACK was lost; successful re-enumeration does not establish that a failed write was safe.

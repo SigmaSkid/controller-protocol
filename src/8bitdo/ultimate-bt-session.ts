@@ -4,7 +4,8 @@ import { buildUltimateBtDiagnosticRequest, buildUltimateBtExitRequest, buildUlti
   buildUltimateBtWriteRequest, buildUltimateBtCommitRequest,
   parseUltimateBtResponse, parseUltimateBtVersion, ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_EXTENDED_SIZE,
   ULTIMATE_BT_CHUNK_SIZE, type UltimateBtResponse, type UltimateBtTransportKind } from "./ultimate-bt.js";
-import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration, editUltimateBtMapping } from "./ultimate-bt-config.js";
+import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration, editUltimateBtMapping,
+  editUltimateBtProfiles, type UltimateBtProfileEdit } from "./ultimate-bt-config.js";
 
 /** Exclusive open PID 6007 HID interface; full reports include IDs. Exchange must
  * ignore unmatched reports, enforce its timeout and reject on disconnect.
@@ -22,6 +23,8 @@ export class UltimateBtSession {
   private opened = false;
   private reportsEnabled: boolean | undefined;
   private exited = false;
+  private writeUncertain = false;
+  private lastRead: Uint8Array | undefined;
   constructor(private readonly io: UltimateBtHidTransport, readonly kind: UltimateBtTransportKind) {}
   private serial<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.queue.then(operation);
@@ -76,7 +79,9 @@ export class UltimateBtSession {
       const size = options.extended ? ULTIMATE_BT_EXTENDED_SIZE : ULTIMATE_BT_CONFIG_SIZE;
       if (this.kind === "wired") {
         if (this.reportsEnabled !== false) await this.state(false);
-        return parseUltimateBtConfiguration(await this.readBytes(size));
+        const config = parseUltimateBtConfiguration(await this.readBytes(size));
+        this.lastRead = config.raw.slice();
+        return config;
       }
       if (this.reportsEnabled !== true) await this.state(true);
       // Receiver CRC is unreliable. Require initialized header and two matching snapshots.
@@ -108,6 +113,7 @@ export class UltimateBtSession {
         if (modeSelected && config.gamepadMode !== 3) throw new Error("Receiver returned a non-Windows configuration");
         const second = await this.readBytes(size, performance.now() + 10000);
         if (!equal(first, second)) throw new Error("Receiver snapshots disagree after initialization");
+        this.lastRead = config.raw.slice();
         return config;
       }
       // Delay-only fallback is not sufficient on the tested receiver 1.04.
@@ -118,6 +124,7 @@ export class UltimateBtSession {
           const first = await this.readBytes(size, deadline), second = await this.readBytes(size, deadline);
           const config = parseUltimateBtConfiguration(first);
           if (!equal(first, second)) throw new Error("Receiver snapshots disagree");
+          this.lastRead = config.raw.slice();
           return config;
         } catch (error) { lastError = error; }
         if (performance.now() >= deadline) break;
@@ -156,19 +163,38 @@ export class UltimateBtSession {
     return this.experimentalWriteP1(baseline, outputCode);
   }
 
-  private experimentalWriteP1(original: Uint8Array, outputCode: number) {
+  private async experimentalWriteP1(original: Uint8Array, outputCode: number) {
     const baseline = Uint8Array.from(original);
+    if (![0x1000, 0x2000].includes(outputCode)) throw new Error("Unsupported experimental write");
+    const originalConfig = parseUltimateBtConfiguration(baseline);
+    const oldCode = originalConfig.profiles[0].mappings[18];
+    if (originalConfig.gamepadMode !== 3 || ![0x1000, 0x2000].includes(oldCode) ||
+        oldCode === outputCode) throw new Error("Expected an A/B mapping change in Windows mode");
+    const next = editUltimateBtMapping(baseline, 0, "P1", outputCode);
+    return this.writeVerified(baseline, next, false);
+  }
+
+  /** Commit edits against a fresh snapshot read by this session. Caller saves
+   * the original snapshot before invoking. Only the supported firmware
+   * versions and initialized Windows-mode profiles are writable. No raw
+   * arbitrary-record write API is exposed. Non-paddle fields still need
+   * hardware validation. */
+  async writeProfileEdits(original: Uint8Array, edits: readonly UltimateBtProfileEdit[]) {
+    const baseline = Uint8Array.from(original);
+    const next = editUltimateBtProfiles(baseline, edits);
+    return this.writeVerified(baseline, next, true);
+  }
+
+  private writeVerified(baseline: Uint8Array, next: Uint8Array, requireSessionRead: boolean) {
     return this.serial(async () => {
       const size = this.kind === "wired" ? ULTIMATE_BT_EXTENDED_SIZE : ULTIMATE_BT_CONFIG_SIZE;
-      if (baseline.length !== size || ![0x1000, 0x2000].includes(outputCode)) {
-        throw new Error("Unsupported experimental write");
-      }
-      const originalConfig = parseUltimateBtConfiguration(baseline);
-      const oldCode = originalConfig.profiles[0].mappings[18];
-      if (originalConfig.gamepadMode !== 3 || ![0x1000, 0x2000].includes(oldCode) ||
-          oldCode === outputCode) throw new Error("Expected an A/B mapping change in Windows mode");
-      const next = editUltimateBtMapping(baseline, 0, "P1", outputCode);
+      if (baseline.length !== size || next.length !== size) throw new Error("Unsupported experimental write: snapshot size");
       this.assertConnected();
+      if (this.writeUncertain) throw new Error("Previous write state uncertain; reconnect and inspect before writing");
+      if (requireSessionRead && (!this.lastRead || !equal(this.lastRead, baseline))) {
+        throw new Error("A fresh configuration snapshot from this session is required");
+      }
+      if (equal(baseline, next)) return parseUltimateBtConfiguration(baseline);
       const versionRaw = await this.io.exchange(buildUltimateBtVersionRequest(),
         r => r.length === 64 && r[0] === 2 && r[1] === 0x22, 700);
       const expectedFirmware = this.kind === "wired" ? 111 : 104;
@@ -187,6 +213,8 @@ export class UltimateBtSession {
         return true;
       };
       if (!await verify(baseline)) throw new Error("Configuration changed since backup; refusing to write");
+      // Any failure after staging begins invalidates this session for further writes.
+      this.writeUncertain = true;
       // Captured standard transfer: cmd 1, 37 chunks, then cmd 6/sub 0x15.
       // Write acknowledgements carry length/offset/total but no payload CRC
       // that can be trusted as proof of the staged data.
@@ -197,12 +225,14 @@ export class UltimateBtSession {
         offset += length;
       }
       // Never commit without verifying the complete accessible staged record.
-      // Receiver staging readback is not yet hardware-validated.
+      // Both transports passed staging, commit and independent persistence tests.
       if (!await verify(next)) {
         throw new Error("Staged configuration differs; commit NOT sent. Reconnect and inspect before retrying.");
       }
       await this.response(buildUltimateBtCommitRequest(), 6, r => r.data.length === 0);
       if (!await verify(next)) throw new Error("Commit sent but readback differs; inspect backup and reconnect, do not retry blindly");
+      this.lastRead = next.slice();
+      this.writeUncertain = false;
       return parseUltimateBtConfiguration(next);
     });
   }

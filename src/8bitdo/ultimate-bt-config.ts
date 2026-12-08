@@ -53,3 +53,90 @@ export function editUltimateBtMapping(data: Uint8Array, profile: number, button:
   view(config.raw).setUint32(228 + 84 * profile + 4 * index, outputCode, true);
   return config.raw;
 }
+
+/** Ordinary Xbox-position output codes. Physical face buttons retain the
+ * Nintendo labels used by ULTIMATE_BT_PHYSICAL_BUTTONS. Turbo, combined
+ * outputs and macro triggers are deliberately not exposed by this editor. */
+export const ULTIMATE_BT_BASIC_OUTPUT_CODES = {
+  none: 0, plus: 1, L3: 2, R3: 4, minus: 8, X: 0x10, Y: 0x20,
+  right: 0x40, left: 0x80, down: 0x100, up: 0x200,
+  L: 0x400, R: 0x800, B: 0x1000, A: 0x2000, ZL: 0x4000, ZR: 0x8000,
+  menu: 0x10000, home: 0x20000,
+} as const;
+export type UltimateBtBasicOutput = keyof typeof ULTIMATE_BT_BASIC_OUTPUT_CODES;
+
+export interface UltimateBtRawRange { start: number; end: number }
+export interface UltimateBtProfileEdit {
+  /** Zero-based slot. Only enabled, initialized profiles may be edited. */
+  profile: number;
+  mappings?: Partial<Record<UltimateBtPhysicalButton, UltimateBtBasicOutput>>;
+  /** Vendor UI intensity levels 0 through 5, represented as floats 0..1. */
+  vibration?: Partial<Record<"left" | "right", number>>;
+  /** Native firmware units (0..128), not percentages. */
+  sticks?: Partial<Record<"left" | "right", UltimateBtRawRange>>;
+  /** Native firmware units (0..255), not percentages. */
+  triggers?: Partial<Record<"left" | "right", UltimateBtRawRange>>;
+}
+function assertKeys(value: object, allowed: readonly string[]): void {
+  if (Object.keys(value).some(key => !allowed.includes(key))) throw new RangeError("Unknown profile edit field");
+}
+
+/** Copy-on-write edits to documented fields only. Unknown bytes, disabled
+ * sections, macros, profile flags, mode, checksum and extension are preserved.
+ * Mapping writes are hardware-verified for P1 A/B; other field writes still
+ * require hardware validation. No profile creation/deletion or mode switching. */
+export function editUltimateBtProfiles(data: Uint8Array, edits: readonly UltimateBtProfileEdit[]): Uint8Array {
+  const config = parseUltimateBtConfiguration(data), v = view(config.raw);
+  if (config.gamepadMode !== 3) throw new RangeError("Only Windows-mode profiles are supported");
+  for (const edit of edits) {
+    assertKeys(edit, ["profile", "mappings", "vibration", "sticks", "triggers"]);
+    const i = edit.profile;
+    if (!Number.isInteger(i) || i < 0 || i > 2 || config.profiles[i].state !== "enabled") {
+      throw new RangeError("Profile is not enabled");
+    }
+    const flags = config.profiles[i].sectionFlags;
+    const requireSection = (section: "mapping" | "vibration" | "sticks" | "triggers") => {
+      if (flags[section] !== ULTIMATE_BT_PROFILE_ENABLED) throw new RangeError("Profile section is not initialized");
+    };
+    if (edit.mappings !== undefined) {
+      requireSection("mapping");
+      assertKeys(edit.mappings, ULTIMATE_BT_PHYSICAL_BUTTONS);
+      for (const [button, code] of Object.entries(edit.mappings)) {
+        if (!Object.hasOwn(ULTIMATE_BT_BASIC_OUTPUT_CODES, code)) throw new RangeError("Unsupported mapping output");
+        v.setUint32(228 + 84 * i + 4 * ULTIMATE_BT_PHYSICAL_BUTTONS.indexOf(button as UltimateBtPhysicalButton),
+          ULTIMATE_BT_BASIC_OUTPUT_CODES[code], true);
+      }
+    }
+    if (edit.vibration !== undefined) {
+      requireSection("vibration");
+      assertKeys(edit.vibration, ["left", "right"]);
+      for (const side of ["left", "right"] as const) {
+        const level = edit.vibration[side];
+        if (level === undefined) continue;
+        if (!Number.isInteger(level) || level < 0 || level > 5) throw new RangeError("Invalid vibration level");
+        v.setFloat32(120 + 12 * i + (side === "right" ? 4 : 0), level / 5, true);
+      }
+    }
+    for (const section of ["sticks", "triggers"] as const) {
+      const ranges = edit[section];
+      if (ranges === undefined) continue;
+      requireSection(section);
+      assertKeys(ranges, ["left", "right"]);
+      const maximum = section === "sticks" ? 128 : 255;
+      const base = (section === "sticks" ? 156 : 180) + 8 * i;
+      for (const side of ["left", "right"] as const) {
+        const range = ranges[side];
+        if (range === undefined) continue;
+        assertKeys(range, ["start", "end"]);
+        if (!Number.isInteger(range.start) || !Number.isInteger(range.end) ||
+            range.start < 0 || range.end > maximum || range.start >= range.end) {
+          throw new RangeError("Invalid analog range");
+        }
+        const offset = base + (side === "right" ? 2 : 0);
+        config.raw[offset] = range.start;
+        config.raw[offset + 1] = range.end;
+      }
+    }
+  }
+  return config.raw;
+}
