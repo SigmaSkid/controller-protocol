@@ -4,6 +4,7 @@ import {
   buildUltimateBtReadRequest, buildUltimateBtReportStateRequest, buildUltimateBtDiagnosticRequest,
   buildUltimateBtExitRequest, identifyUltimateBtDevice, parseUltimateBtResponse, parseUltimateBtDiagnostics,
   buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
+  buildUltimateBtWriteRequest, buildUltimateBtCommitRequest,
   parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
   ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED,
   UltimateBtSession, type UltimateBtHidTransport,
@@ -156,4 +157,55 @@ test("experimental receiver initialization does not select mode for an initializ
   const data = syntheticRecord(), mock = fakeTransport(data, true);
   assert.deepEqual((await new UltimateBtSession(mock.io, "receiver").readConfiguration({ receiverWindowsInit: true })).raw, data);
   assert.ok(mock.commands.every(c => c === 2 || c === 7));
+});
+
+test("write framing matches captured standard transfer and commit", () => {
+  const request = buildUltimateBtWriteRequest(1620, new Uint8Array(32));
+  assert.deepEqual(request.slice(0, 19), hex("81310401000000200001947406000054060000"));
+  assert.deepEqual(buildUltimateBtCommitRequest().slice(0, 19), hex("81110406001500000000000000000000000000"));
+  assert.throws(() => buildUltimateBtWriteRequest(1651, new Uint8Array(2)), RangeError);
+});
+function writableMock(corruptStage = false) {
+  const original = new Uint8Array(1940).fill(255); original.set(syntheticRecord());
+  const working = original.slice(), commands: number[] = [];
+  let committed = false;
+  const io: UltimateBtHidTransport = {
+    async exchange(request, accepts) {
+      if (request[2] === 0) { assert.equal(accepts(version), true); return version; }
+      const v = new DataView(request.buffer, request.byteOffset, request.byteLength);
+      const cmd = v.getUint16(3, true), total = v.getUint32(11, true);
+      const offset = v.getUint32(15, true), length = v.getUint16(7, true);
+      commands.push(cmd);
+      let payload = new Uint8Array(length);
+      if (cmd === 1) {
+        assert.equal(v.getUint16(9, true), ultimateBtCrc16(request.subarray(19, 19 + length)));
+        working.set(request.subarray(19, 19 + length), offset);
+        if (corruptStage) working[300] ^= 1;
+      } else if (cmd === 2) {
+        payload = working.slice(offset, offset + length);
+      } else if (cmd === 6) { committed = true; }
+      const r = reply(cmd, total, offset, payload);
+      assert.equal(accepts(r), true); return r;
+    },
+    async send() {},
+  };
+  return { original, commands, io, committed: () => committed };
+}
+test("wired experimental write verifies full RAM before commit and preserves extension", async () => {
+  const mock = writableMock();
+  const next = await new UltimateBtSession(mock.io, "wired").experimentalWriteWiredP1(mock.original, 0x2000);
+  assert.deepEqual(next.raw, editUltimateBtMapping(mock.original, 0, "P1", 0x2000));
+  assert.equal(mock.commands.filter(c => c === 1).length, 37);
+  assert.equal(mock.commands.filter(c => c === 6).length, 1);
+  assert.equal(mock.committed(), true);
+});
+test("staged readback mismatch cannot trigger a commit", async () => {
+  const mock = writableMock(true);
+  await assert.rejects(new UltimateBtSession(mock.io, "wired").experimentalWriteWiredP1(mock.original, 0x2000), /commit NOT sent/);
+  assert.equal(mock.committed(), false);
+});
+test("receiver writes are rejected without sending any commands", async () => {
+  const mock = writableMock();
+  await assert.rejects(new UltimateBtSession(mock.io, "receiver").experimentalWriteWiredP1(mock.original, 0x2000), /Unsupported/);
+  assert.equal(mock.commands.length, 0);
 });

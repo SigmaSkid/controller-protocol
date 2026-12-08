@@ -1,9 +1,10 @@
 import { buildUltimateBtDiagnosticRequest, buildUltimateBtExitRequest, buildUltimateBtReadRequest,
   buildUltimateBtReportStateRequest, buildUltimateBtVersionRequest, parseUltimateBtDiagnostics,
   buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
+  buildUltimateBtWriteRequest, buildUltimateBtCommitRequest,
   parseUltimateBtResponse, parseUltimateBtVersion, ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_EXTENDED_SIZE,
   ULTIMATE_BT_CHUNK_SIZE, type UltimateBtResponse, type UltimateBtTransportKind } from "./ultimate-bt.js";
-import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration } from "./ultimate-bt-config.js";
+import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration, editUltimateBtMapping } from "./ultimate-bt-config.js";
 
 /** Exclusive open PID 6007 HID interface; full reports include IDs. Exchange must
  * ignore unmatched reports, enforce its timeout and reject on disconnect.
@@ -15,7 +16,7 @@ export interface UltimateBtHidTransport {
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 function equal(a: Uint8Array, b: Uint8Array): boolean { return a.length === b.length && a.every((byte, i) => byte === b[i]); }
 
-/** Serialized read-only configuration session. Do not share the HID handle. */
+/** Serialized configuration session. Do not share the HID handle. */
 export class UltimateBtSession {
   private queue: Promise<void> = Promise.resolve();
   private opened = false;
@@ -124,6 +125,51 @@ export class UltimateBtSession {
         if (performance.now() < deadline) await this.state(true);
       } while (performance.now() < deadline);
       throw new Error("Receiver did not provide a stable initialized configuration", { cause: lastError });
+    });
+  }
+  /**
+   * Hardware-validation API, not a general configuration writer.
+   * Wired firmware 1.11, Windows mode, enabled profile 1, P1 only,
+   * Xbox A/B output codes only. Caller must durably save the original
+   * full extended snapshot before invoking. Do not retry on failure:
+   * partial staging or an uncertain commit may have changed device state.
+   */
+  experimentalWriteWiredP1(original: Uint8Array, outputCode: number) {
+    const baseline = Uint8Array.from(original);
+    return this.serial(async () => {
+      if (this.kind !== "wired" || baseline.length !== ULTIMATE_BT_EXTENDED_SIZE ||
+          ![0x1000, 0x2000].includes(outputCode)) throw new Error("Unsupported experimental write");
+      const originalConfig = parseUltimateBtConfiguration(baseline);
+      const oldCode = originalConfig.profiles[0].mappings[18];
+      if (originalConfig.gamepadMode !== 3 || ![0x1000, 0x2000].includes(oldCode) ||
+          oldCode === outputCode) throw new Error("Expected an A/B mapping change in Windows mode");
+      const next = editUltimateBtMapping(baseline, 0, "P1", outputCode);
+      this.assertConnected();
+      const versionRaw = await this.io.exchange(buildUltimateBtVersionRequest(),
+        r => r.length === 64 && r[0] === 2 && r[1] === 0x22, 700);
+      if (parseUltimateBtVersion(versionRaw, this.kind).firmware !== 111) throw new Error("Experimental write requires controller firmware 1.11");
+      await this.ensureOpen();
+      if (this.reportsEnabled !== false) await this.state(false);
+      if (!equal(await this.readBytes(ULTIMATE_BT_EXTENDED_SIZE), baseline)) {
+        throw new Error("Configuration changed since backup; refusing to write");
+      }
+      // Captured standard transfer: cmd 1, 37 chunks, then cmd 6/sub 0x15.
+      // Write acknowledgements carry length/offset/total but no payload CRC
+      // that can be trusted as proof of the staged data.
+      for (let offset = 0; offset < ULTIMATE_BT_CONFIG_SIZE;) {
+        const length = Math.min(ULTIMATE_BT_CHUNK_SIZE, ULTIMATE_BT_CONFIG_SIZE - offset);
+        await this.response(buildUltimateBtWriteRequest(offset, next.subarray(offset, offset + length)), 1,
+          r => r.total === ULTIMATE_BT_CONFIG_SIZE && r.offset === offset && r.data.length === length);
+        offset += length;
+      }
+      // Read the whole 1940-byte RAM record back BEFORE saving flash.
+      if (!equal(await this.readBytes(ULTIMATE_BT_EXTENDED_SIZE), next)) {
+        throw new Error("Staged configuration differs; commit NOT sent. Reconnect and inspect before retrying.");
+      }
+      await this.response(buildUltimateBtCommitRequest(), 6, r => r.data.length === 0);
+      const committed = await this.readBytes(ULTIMATE_BT_EXTENDED_SIZE);
+      if (!equal(committed, next)) throw new Error("Commit sent but readback differs; inspect backup and reconnect, do not retry blindly");
+      return parseUltimateBtConfiguration(committed);
     });
   }
   readDiagnostics() {

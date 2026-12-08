@@ -13,7 +13,9 @@ Bluetooth/2.4 GHz switch. Not Ultimate 2, the Xbox-layout Ultimate 2.4G or BLE.
   V1 on Windows. The receiver can initially return erased data and its response
   CRC is unreliable. Linux testing returned 25 identical erased headers in
   20 seconds. Opt-in Windows-mode initialization (0x14 sub 3, empty payload
-  CRC FFFF) reproduces the Windows trace; Linux validation is pending.
+  CRC FFFF) reproduces the Windows trace and succeeded on Linux: 1652-byte
+  stable readback, three matching profiles, 267 live samples and automatic
+  same-port XInput restoration. The opt-in remains until more testing.
   Controller firmware dispatch at 0x0101f02c selects mode and reloads profile
   data; receiver status 05 is not a success guarantee. Accept only stable
   initialized mode-3 readback after the command.
@@ -32,10 +34,12 @@ Bluetooth/2.4 GHz switch. Not Ultimate 2, the Xbox-layout Ultimate 2.4G or BLE.
 - Wired diagnostics expose a battery candidate. Charging state, discharge
   behavior, and receiver telemetry are not established. Diagnostic axes are
   eight-bit, not raw Hall sensor readings.
-- No persistent writes, calibration, factory reset, firmware modification,
-  gyro, or extended macro/rumble interpretation. The pure mapping edit helper
-  is for developing lossless record edits, not sending them. Record checksum
-  is opaque. Preserve unknown bytes.
+- Experimental wired firmware 1.11 profile-1 P1 A/B remap only; no receiver
+  writes, calibration, factory reset, firmware modification, gyro, or extended
+  macro/rumble interpretation. The record checksum remains opaque; preserve
+  it and all unrelated bytes. The write path checks the entire 1940-byte
+  backup before staging, verifies RAM before committing, and verifies all
+  bytes after committing. Reconnect verification is still necessary.
 
 ## API
 
@@ -58,7 +62,7 @@ The validator requires access to the matching hidraw and input nodes. It only
 sends version, read, report-state, diagnostics and exit commands by default.
 Opt-in `--receiver-windows-init` additionally sends the captured mode selector
 only after detecting the erased receiver record; it may reload working profile
-state. No write or commit commands are sent. Default behavior exits and waits
+state. No write or commit commands are sent in normal validation. Default behavior exits and waits
 up to six seconds for same-port XInput re-enumeration; `--stay` leaves config mode
 active for further tests. `--extended` is wired-only. Capture folders contain
 real device configuration and raw HID replies, so keep them outside the repo.
@@ -69,3 +73,7 @@ Related independent research:
 
 Tests use an individual captured diagnostic report and synthetic profiles,
 not proprietary firmware, full captures, serial numbers or personal settings.
+
+## Experimental wired write validation
+
+Only with explicit `--extended --expect-p1 0x1000 --write-p1 0x2000` (or reverse), wired firmware 1.11, no live diagnostics. A private baseline is saved before writing. Reconnect and validate using `--extended --expect-p1 0x2000` before restoring with the reverse arguments. If any stage fails, do not retry blindly; inspect the saved configuration and packet log. The 1652-byte transfer and commit format match the Windows trace and controller firmware dispatcher; the opaque record checksum is preserved, not recomputed. Hardware validation is pending.

@@ -42,7 +42,7 @@ export function parseUltimateBtConfiguration(data: Uint8Array) {
   return { ...header, profiles, raw: Uint8Array.from(data), extended: Uint8Array.from(data.subarray(ULTIMATE_BT_CONFIG_SIZE)) };
 }
 /** Local edit only: preserve the opaque record checksum and all unrelated bytes.
- * Not a persistent write API; do not send until write semantics are validated. */
+ * The experimental wired write path separately verifies staged and committed readback. */
 export function editUltimateBtMapping(data: Uint8Array, profile: number, button: UltimateBtPhysicalButton, outputCode: number): Uint8Array {
   const config = parseUltimateBtConfiguration(data), index = ULTIMATE_BT_PHYSICAL_BUTTONS.indexOf(button);
   if (!Number.isInteger(profile) || profile < 0 || profile > 2 || index < 0 ||

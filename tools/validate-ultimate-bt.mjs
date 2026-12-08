@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Linux-only validator for the compiled protocol module. No configuration writes. */
+/** Linux-only validator. Read-only unless an explicit wired paddle-write test is requested. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -13,9 +13,10 @@ const { values } = parseArgs({ options: {
   out: { type: 'string' }, seconds: { type: 'string', default: '0' },
   extended: { type: 'boolean' }, stay: { type: 'boolean' }, help: { type: 'boolean' },
   'receiver-windows-init': { type: 'boolean' },
+  'expect-p1': { type: 'string' }, 'write-p1': { type: 'string' },
 } });
 if (values.help) {
-  console.log('Usage: node tools/validate-ultimate-bt.mjs --out DIR [--seconds 0..30] [--extended] [--stay] [--receiver-windows-init]');
+  console.log('Usage: node tools/validate-ultimate-bt.mjs --out DIR [--seconds 0..30] [--extended] [--stay] [--receiver-windows-init] [--expect-p1 0x1000|0x2000] [--write-p1 0x1000|0x2000]');
   process.exit(0);
 }
 const seconds = Number(values.seconds);
@@ -46,7 +47,17 @@ function discover() {
   if (found.length !== 1) throw new Error(`Expected one supported config-mode HID device, found ${found.length}; run switch_ultimate.py first`);
   return found[0];
 }
+const parseCode = value => {
+  if (value === undefined) return undefined;
+  if (!['0x1000', '0x2000'].includes(value)) throw new Error('Only 0x1000 and 0x2000 supported in this experiment');
+  return Number(value);
+};
+const expectedP1 = parseCode(values['expect-p1']), writeP1 = parseCode(values['write-p1']);
 const device = discover();
+if (writeP1 !== undefined && (device.kind !== 'wired' || !values.extended || expectedP1 === undefined ||
+    writeP1 === expectedP1 || seconds !== 0 || values.stay)) {
+  throw new Error('Write requires wired --extended, different --expect-p1 and --write-p1 codes, no diagnostics or --stay');
+}
 if (values.extended && device.kind !== 'wired') throw new Error('Extended reads are wired-only');
 if (values['receiver-windows-init'] && device.kind !== 'receiver') throw new Error('Receiver initialization is receiver-only');
 fs.mkdirSync(values.out, { mode: 0o700 }); // no overwriting previous captures
@@ -110,6 +121,20 @@ try {
     const mappings = Object.fromEntries(ULTIMATE_BT_PHYSICAL_BUTTONS.map((b, j) => [b, '0x' + p.mappings[j].toString(16)]));
     console.log('Profile', i + 1, { state: p.state, vibration: p.vibration, sticks: p.sticks, triggers: p.triggers,
       featureBits: '0x' + p.featureBits.toString(16), mappings, macroCount: p.macroCount });
+  }
+  if (expectedP1 !== undefined) {
+    if (config.profiles[0].mappings[18] !== expectedP1) throw new Error('Profile 1 P1 does not match expected value; no write sent');
+    console.log('Profile 1 P1 verified:', '0x' + expectedP1.toString(16));
+  }
+  if (writeP1 !== undefined) {
+    // configuration.bin is an exclusive, private copy of the full baseline;
+    // sync it before allowing any mutation on the device.
+    const backup = fs.openSync(path.join(values.out, 'configuration.bin'), 'r+');
+    try { fs.fsyncSync(backup); } finally { fs.closeSync(backup); }
+    console.log('EXPERIMENTAL PERSISTENT WRITE: profile 1 P1 only. Backup:', path.join(values.out, 'configuration.bin'));
+    const updated = await session.experimentalWriteWiredP1(config.raw, writeP1);
+    fs.writeFileSync(path.join(values.out, 'configuration-after.bin'), updated.raw, { mode: 0o600 });
+    console.log('Commit and full readback verified. Reconnect to verify persistence before restoring.');
   }
   if (seconds) {
     console.log('GO: move sticks, triggers, press buttons and paddles.');

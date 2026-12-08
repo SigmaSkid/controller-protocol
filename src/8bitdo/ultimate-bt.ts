@@ -1,5 +1,5 @@
 /** First-generation Ultimate Bluetooth, wired and dedicated receiver.
- * Report arrays include the report ID. No persistent writes are exposed.
+ * Report arrays include the report ID. Persistent writes are experimental.
  */
 export const ULTIMATE_BT_VENDOR_ID = 0x2dc8;
 export const ULTIMATE_BT_XINPUT_PID = 0x3106;
@@ -83,6 +83,19 @@ export function buildUltimateBtReadRequest(kind: UltimateBtTransportKind, total:
   if (kind === "receiver") data.fill(0xcc);
   return build(2, 0, data, total, offset, true);
 }
+/** Transfer only the standard record, never the extended region. */
+export function buildUltimateBtWriteRequest(offset: number, data: Uint8Array): Uint8Array {
+  if (!Number.isInteger(offset) || offset < 0 || data.length < 1 ||
+      data.length > ULTIMATE_BT_CHUNK_SIZE || offset + data.length > ULTIMATE_BT_CONFIG_SIZE) {
+    throw new RangeError("Invalid Ultimate Bluetooth write range");
+  }
+  return build(1, 0, data, ULTIMATE_BT_CONFIG_SIZE, offset, true);
+}
+
+export function buildUltimateBtCommitRequest(): Uint8Array {
+  return build(6, 0x15, new Uint8Array(), 0, 0, false);
+}
+
 export function parseUltimateBtVersion(report: Uint8Array, kind: UltimateBtTransportKind) {
   if (report.length !== 64 || report[0] !== 2 || report[1] !== 0x22) throw new RangeError("Invalid version response");
   return { firmware: view(report).getUint16(2, true), beta: report[4],
