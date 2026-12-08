@@ -5,7 +5,7 @@ import {
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const hex = data => Array.from(data, b => b.toString(16).padStart(2, '0')).join('');
+import { makeTransport } from './ultimate-bt-browser-transport.mjs';
 const log = [];
 function record(event, details = {}) {
   const entry = { t: Math.round(performance.now() * 1000) / 1000, event, ...details };
@@ -194,51 +194,6 @@ async function listGranted() {
   const found = (await navigator.hid.getDevices()).filter(d => d.vendorId === ULTIMATE_BT_VENDOR_ID);
   record('granted_hid', { devices: found.map(hidInfo) });
 }
-function makeTransport(d) {
-  let pending = null, dead = false;
-  function close(reason) {
-    dead = true;
-    pending?.fail(new Error(reason));
-    d.removeEventListener('inputreport', onReport);
-  }
-  function onReport(event) {
-    if (event.reportId !== 2 || event.data.byteLength !== 63) return;
-    const raw = new Uint8Array(64); raw[0] = event.reportId;
-    raw.set(new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength), 1);
-    // Only log replies to active exchanges; unsolicited reports can be frequent.
-    if (!pending) return;
-    record('hid_in', { hex: hex(raw) });
-    try { if (pending.accepts(raw)) pending.done(raw); }
-    catch (error) { pending?.fail(error); }
-  }
-  d.addEventListener('inputreport', onReport);
-  function send(report) {
-    if (dead || !d.opened) return Promise.reject(new Error('HID device closed'));
-    if (report.length !== 64 || report[0] !== 0x81) return Promise.reject(new Error('Unexpected output report'));
-    record('hid_out', { hex: hex(report) });
-    return d.sendReport(report[0], report.slice(1));
-  }
-  function exchange(report, accepts, timeoutMs) {
-    if (dead || pending) return Promise.reject(new Error('HID closed or busy'));
-    return new Promise((resolve, reject) => {
-      let timer;
-      const finish = (fn, value) => {
-        if (pending !== request) return;
-        pending = null; clearTimeout(timer); fn(value);
-      };
-      const request = { accepts, done: value => finish(resolve, value), fail: error => finish(reject, error) };
-      pending = request;
-      timer = setTimeout(() => {
-        record('hid_timeout', { timeoutMs });
-        // Do not allow subsequent exchanges on a transport with a late reply.
-        close('HID exchange timed out; reopen device');
-      }, timeoutMs);
-      // Install the listener before sending: the reply can precede sendReport resolution.
-      Promise.resolve().then(() => send(report)).catch(error => request.fail(error));
-    });
-  }
-  return { exchange, send, close };
-}
 async function choose() {
   if (session) throw new Error('Close current configuration session first');
   if (!navigator.hid) throw new Error('WebHID unavailable; use Chromium on localhost or HTTPS');
@@ -252,7 +207,7 @@ async function choose() {
   const d = matches[0], identity = identifyUltimateBtDevice(d.vendorId, d.productId, d.productName);
   await d.open();
   device = d;
-  transport = makeTransport(d);
+  transport = makeTransport(d, record);
   session = new UltimateBtSession(transport, identity.transport);
   $('hidStatus').textContent = 'Opened ' + d.productName + ' (' + identity.transport + ')';
   invalidateSnapshot(); writeFailed = false; versionInfo = undefined;

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ultimate Bluetooth · Local configurator</title>
+<style>
+:root {color-scheme:light dark; font:15px/1.5 system-ui,sans-serif; --accent:#4b88e8; --line:color-mix(in srgb,currentColor 18%,transparent); --surface:color-mix(in srgb,currentColor 4%,transparent)}
+*{box-sizing:border-box} body{margin:0;max-width:1120px;padding:24px;margin-inline:auto} h1,h2,h3,p{margin:0} h1{font-size:25px} h2{font-size:18px} h3{font-size:15px} small,.muted{opacity:.72} header,.bar,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap} header{justify-content:space-between;margin-bottom:20px} section{border:1px solid var(--line);border-radius:12px;padding:18px;margin:12px 0} .bar{justify-content:space-between} .stack{display:grid;gap:12px} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px} .tile{padding:12px;background:var(--surface);border-radius:8px} label{display:block;font-size:13px} button,input,select{font:inherit;border:1px solid var(--line);border-radius:7px;padding:7px 10px;background:Canvas;color:CanvasText} button{cursor:pointer} button.primary{background:#356dc8;color:white;border-color:#356dc8} button:disabled,input:disabled,select:disabled{opacity:.45;cursor:default} select{max-width:100%;width:100%} #pad{width:auto;max-width:100%} input[type=number]{width:88px} input[type=checkbox]{accent-color:var(--accent)} .range{display:flex;align-items:center;gap:8px;flex-wrap:wrap} .mapping{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px} .mapping label{display:grid;gap:4px} .tabs{display:flex;gap:7px;flex-wrap:wrap} .tabs button[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 -2px var(--accent)} .warning{border-left:3px solid #d99a37;padding-left:10px} .error{color:#e15e5e} .ok{color:#309b72} .sticky{position:sticky;bottom:0;background:Canvas;z-index:1;box-shadow:0 -4px 20px #0001} pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;font-size:12px} .stick{width:128px;height:128px;border:1px solid var(--line);border-radius:50%;position:relative;margin:8px auto;background:linear-gradient(transparent 49.5%,var(--line) 50%,transparent 50.5%),linear-gradient(90deg,transparent 49.5%,var(--line) 50%,transparent 50.5%)} .dot{position:absolute;width:12px;height:12px;background:var(--accent);border-radius:50%;transform:translate(-50%,-50%);left:50%;top:50%} progress{width:100%;accent-color:var(--accent)} [hidden]{display:none!important} @media(max-width:600px){body{padding:12px}section{padding:12px}}
+</style>
+</head>
+<body>
+<header><div><h1>8BitDo Ultimate Bluetooth</h1><p class="muted">Local configurator · original first-generation controller</p></div><div id="badge" aria-live="polite">Disconnected</div></header>
+<section class="stack">
+<div class="bar"><h2>Connection</h2><div class="actions"><button id="connect" class="primary">Connect controller</button><button id="authorize" hidden>Choose configuration device</button><button id="disconnect" disabled>Disconnect &amp; return to gamepad</button></div></div>
+<select id="pad" aria-label="Select controller" hidden></select>
+<p id="status" role="status">Connect your controller via USB or its 2.4 GHz receiver, then select Connect controller.</p>
+<p id="deviceInfo" class="muted"></p>
+</section>
+<div id="workspace" hidden>
+<section class="stack">
+<div class="bar"><h2>Profiles</h2><div id="profiles" class="tabs"></div></div>
+<p id="profileInfo" class="muted"></p>
+<div id="editor" class="stack">
+<div class="bar"><h3>Button mapping</h3><small>Physical Nintendo labels → Xbox output positions</small></div>
+<div id="mappings" class="mapping"></div>
+<div class="bar"><h3>Vibration</h3><small>Six intensity levels, 0–5</small></div><div id="vibration" class="grid"></div>
+<div class="bar"><h3>Analog sticks</h3><small>Inner / outer endpoints (0–128 raw units)</small></div><div id="sticks" class="grid"></div>
+<div class="bar"><h3>Triggers</h3><small>Start / end (0–255 raw units)</small></div><div id="triggers" class="grid"></div>
+<p id="advanced" class="muted"></p>
+</div>
+</section>
+<section class="stack">
+<div class="bar"><h2>Live input diagnostics</h2><button id="diagnostics">Start live test</button></div>
+<div class="grid">
+<div class="tile"><h3>Left stick</h3><div class="stick"><div id="leftDot" class="dot"></div></div><p id="leftAxes" class="muted">—</p></div>
+<div class="tile"><h3>Right stick</h3><div class="stick"><div id="rightDot" class="dot"></div></div><p id="rightAxes" class="muted">—</p></div>
+<div class="tile stack"><h3>Triggers</h3><label>Left <span id="ltVal">—</span><progress id="lt" max="255" value="0"></progress></label><label>Right <span id="rtVal">—</span><progress id="rt" max="255" value="0"></progress></label><p id="buttons">Buttons: —</p><p id="rate" class="muted"></p></div>
+</div>
+</section>
+<section class="stack sticky">
+<div class="bar"><h2 id="changes">No pending changes</h2><div class="actions"><button id="reload">Read again</button><button id="discard">Discard changes</button><button id="backup">Download backup</button><button id="apply" class="primary" disabled>Apply to controller</button></div></div>
+<p id="saveInfo" class="muted">Edits are staged locally. Only Apply writes to the controller.</p>
+<p class="warning">P1 A/B remapping is hardware-verified. Other mappings, vibration and analog range edits are experimental. Macros, feature flags, profile creation/deletion, calibration and Switch mode are not editable here.</p>
+</section>
+</div>
+<section><details><summary>Protocol log / diagnostics</summary><div class="actions"><button id="saveLog">Download JSON log</button></div><pre id="log"></pre></details></section>
+<script type="module" src="./ultimate-bt-local.mjs"></script>
+</body></html>

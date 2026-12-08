@@ -1,0 +1,335 @@
+import {
+  identifyUltimateBtDevice, ULTIMATE_BT_VENDOR_ID, ULTIMATE_BT_CONFIG_PID,
+  ULTIMATE_BT_RUMBLE_KNOCK, ULTIMATE_BT_PROFILE_ENABLED,
+  ULTIMATE_BT_PHYSICAL_BUTTONS, ULTIMATE_BT_BASIC_OUTPUT_CODES,
+  editUltimateBtProfiles, UltimateBtSession, buildUltimateBtExitRequest,
+} from '../dist/8bitdo/index.js';
+import { makeTransport } from './ultimate-bt-browser-transport.mjs';
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const eq = (a,b) => a.length === b.length && a.every((v,i)=>v===b[i]);
+const records = [];
+let busy = false, device, session, io, snapshot, version, selected = 0;
+let drafts = new Map(), uncertain = false, testing = false, testTask;
+let discovery = false, awaitingHid = false, wantedKind, lastInventory = '';
+let backupSaved = false;
+function record(event, details = {}) {
+  const entry = { t: Math.round(performance.now()*1000)/1000, event, ...details };
+  records.push(entry);
+  if (records.length > 20000) records.shift();
+  const line = JSON.stringify(entry);
+  const el = $('log');
+  el.textContent = (el.textContent + line + '\n').slice(-40000);
+  el.scrollTop = el.scrollHeight;
+}
+function status(text, type = '') { $('status').textContent = text; $('status').className = type; }
+function download(data, name, mime) {
+  const url = URL.createObjectURL(new Blob([data], {type:mime}));
+  const a = document.createElement('a'); a.href=url; a.download=name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function padKind(p) {
+  const m = /^(.*?)\s*\((?:STANDARD GAMEPAD\s+)?Vendor:\s*2dc8\s+Product:\s*3106\)$/i.exec(p.id);
+  if (!m) return undefined;
+  return identifyUltimateBtDevice(0x2dc8,0x3106,m[1])?.transport;
+}
+function supportedPads() {
+  return Array.from(navigator.getGamepads?.() ?? []).filter(p=>p?.connected && padKind(p) && p.vibrationActuator?.playEffect);
+}
+function selectedPad() { return supportedPads().find(p=>String(p.index)===$('pad').value); }
+function refreshInventory() {
+  const pads=supportedPads(), sig=JSON.stringify(pads.map(p=>[p.index,p.id]));
+  if(sig===lastInventory)return;
+  lastInventory=sig;
+  const previous=$('pad').value;
+  $('pad').replaceChildren(...pads.map(p=>new Option(p.id,String(p.index))));
+  if(pads.some(p=>String(p.index)===previous))$('pad').value=previous;
+  $('pad').hidden=!discovery || pads.length<2;
+  if(discovery && !busy && !awaitingHid && !session) {
+    status(pads.length ? 'Controller detected. Select Connect controller.' : 'No supported controller exposed to this page yet. Move a stick or press a button, then connect.');
+  }
+}
+function poll(){try{refreshInventory();}catch(e){if(discovery)status(String(e),'error');}requestAnimationFrame(poll);}
+function hasReport(cs,key,id){return cs.some(c=>c[key]?.some(r=>r.reportId===id)||hasReport(c.children??[],key,id));}
+function configIdentity(d){
+  const i=identifyUltimateBtDevice(d.vendorId,d.productId,d.productName);
+  return i?.mode==='config' && hasReport(d.collections,'inputReports',2) && hasReport(d.collections,'outputReports',129) ? i : undefined;
+}
+function eligibleHid(d){const i=configIdentity(d);return i && (!wantedKind || i.transport===wantedKind);}
+async function granted(){return (await navigator.hid.getDevices()).filter(eligibleHid);}
+function setBusyControls(){
+  $('connect').disabled=busy||!!session||awaitingHid;
+  $('authorize').hidden=!awaitingHid;
+  $('authorize').disabled=busy;
+  $('disconnect').disabled=busy||(!session&&!awaitingHid&&!discovery);
+  $('pad').disabled=busy;
+  $('badge').textContent=busy?'Working…':session?'Configuration mode':awaitingHid?'Awaiting permission':'Disconnected';
+  $('workspace').hidden=!snapshot;
+  $('editor').inert=busy||testing||uncertain||!writable();
+  for(const id of ['reload','discard','backup','apply'])$(id).disabled=busy||testing||!snapshot;
+  $('diagnostics').disabled=busy||!session||uncertain;
+  $('diagnostics').textContent=testing?'Stop live test':'Start live test';
+  $('reload').disabled ||= uncertain;
+  $('discard').disabled ||= !drafts.size;
+  $('apply').disabled ||= !writable()||!drafts.size||uncertain;
+  $('backup').disabled ||= !snapshot;
+  $('changes').textContent=drafts.size?drafts.size+' pending change'+(drafts.size===1?'':'s'):'No pending changes';
+  $('saveInfo').textContent=uncertain?'Write state uncertain. Disconnect, reconnect, inspect the backup before any further writes.':
+    !writable()?'Read-only: firmware or gamepad mode is not validated for writes.':
+    backupSaved?'Backup downloaded; confirm it was saved before applying.':'Edits are staged locally. Download a backup before applying.';
+}
+async function run(action){
+  if(busy)return;
+  busy=true;setBusyControls();
+  try{await action();}
+  catch(e){record('error',{message:String(e)});status(String(e),'error');}
+  finally{busy=false;setBusyControls();}
+}
+async function knock(p){
+  const actuator=p.vibrationActuator, effects=[];
+  let stopped=false;
+  const present=()=>supportedPads().some(x=>x.index===p.index&&x.id===p.id);
+  const observe=(promise,step)=>effects.push(Promise.resolve(promise).then(
+    result=>{record('effect_result',{step,result});return result;},
+    e=>{record('effect_error',{step,error:String(e)});return 'error';}));
+  if(!document.hasFocus()||document.hidden)throw Error('Keep this tab focused during mode switching.');
+  record('knock_start',{id:p.id,kind:padKind(p)});
+  try{
+    for(let i=0;i<4;i++){
+      if(!present()||!document.hasFocus()||document.hidden)throw Error('Controller disconnected or tab lost focus.');
+      const [strong,weak]=ULTIMATE_BT_RUMBLE_KNOCK[i];
+      observe(actuator.playEffect('dual-rumble',{duration:1000,startDelay:0,strongMagnitude:strong*256/65535,weakMagnitude:weak*256/65535}),i+1);
+      await sleep(16);
+    }
+    observe(actuator.reset(),5);stopped=true;
+  }finally{if(!stopped){try{await Promise.race([actuator.reset(),sleep(1000)]);}catch{}}}
+  const results=await Promise.race([Promise.all(effects),sleep(1500).then(()=>null)]);
+  record('knock_effects',{results});
+  // A disappearing XInput device is not sufficient proof; wait for either the
+  // granted configuration HID interface or the exact config-mode gamepad ID.
+  const deadline=performance.now()+6500;
+  while(performance.now()<deadline){
+    const devices=await granted();
+    const configPad=Array.from(navigator.getGamepads()??[]).some(x=>x?.connected &&
+      /Vendor:\s*2dc8\s+Product:\s*6007\)/i.test(x.id) &&
+      (wantedKind==='receiver'?/Ultimate Wireless Controller/i:/Ultimate Controller/i).test(x.id));
+    if(devices.length||configPad)return;
+    await sleep(100);
+  }
+  if(present())throw Error('Mode switch did not complete. Try Connect again (wired may need another attempt).');
+  // The gamepad API may conceal the new device; let the chooser verify it.
+}
+async function beginConnect(){
+  if(!navigator.hid||!navigator.getGamepads)throw Error('Use a Chromium browser with WebHID on localhost or HTTPS.');
+  discovery=true;lastInventory='';refreshInventory();
+  const candidates=supportedPads(), existing=await granted();
+  if(existing.length===1 && !candidates.length){await openConfig(existing[0]);return;}
+  if(existing.length>0){
+    // Avoid selecting an already-configured device when another gamepad exists.
+    awaitingHid=true;status('Choose the controller configuration interface.');return;
+  }
+  if(!candidates.length){
+    status('No supported controller detected yet. Move a stick or press a button, then select Connect controller.');return;
+  }
+  if(candidates.length>1&&$('pad').hidden){$('pad').hidden=false;status('Choose the controller, then select Connect controller.');return;}
+  const pad=selectedPad()??(candidates.length===1?candidates[0]:undefined);
+  if(!pad)throw Error('Choose a supported controller.');
+  // The configuration HID picker cannot reliably correlate two same-model pads.
+  if(candidates.length>1)throw Error('For this local test, disconnect other supported Ultimate Bluetooth controllers first.');
+  wantedKind=padKind(pad);
+  status('Switching to configuration mode…');
+  await knock(pad);
+  const found=await granted();
+  if(found.length===1){await openConfig(found[0]);return;}
+  awaitingHid=true;status('Select Choose configuration device to grant WebHID access.');
+}
+async function authorize(){
+  const chosen=await navigator.hid.requestDevice({filters:[{vendorId:ULTIMATE_BT_VENDOR_ID,productId:ULTIMATE_BT_CONFIG_PID}]});
+  const matches=chosen.filter(eligibleHid);
+  if(matches.length!==1){status('No matching configuration device selected. Retry or reconnect physically.');return;}
+  await openConfig(matches[0]);
+}
+async function openConfig(d){
+  const identity=configIdentity(d);
+  if(!identity||!eligibleHid(d))throw Error('Unexpected configuration device.');
+  await d.open();
+  device=d;io=makeTransport(d,record);session=new UltimateBtSession(io,identity.transport);
+  awaitingHid=false;discovery=false;uncertain=false;wantedKind=identity.transport;
+  const current=session;
+  status('Reading firmware and profiles…');
+  version=await current.identify();
+  if(session!==current)throw Error('Device disconnected.');
+  $('deviceInfo').textContent=d.productName+' · '+identity.transport+' · '+version.target+' firmware '+(version.firmware/100).toFixed(2);
+  record('firmware',version);
+  await readProfiles();
+}
+function writable(){return !!session&&!!snapshot&&!uncertain&&snapshot.gamepadMode===3&&version?.firmware===(session.kind==='wired'?111:104);}
+async function readProfiles(){
+  const current=session;
+  if(!current)throw Error('No session.');
+  const config=await current.readConfiguration({extended:current.kind==='wired',receiverWindowsInit:current.kind==='receiver'});
+  if(session!==current)throw Error('Device disconnected.');
+  snapshot=config;drafts.clear();backupSaved=false;
+  if(config.activeProfile!==null)selected=config.activeProfile;
+  record('configuration',{size:config.raw.length,mode:config.gamepadMode,active:config.activeProfile,profiles:config.profiles.map(p=>({state:p.state,mappings:p.mappings,vibration:p.vibration,sticks:p.sticks,triggers:p.triggers}))});
+  render();status('Connected. Configuration read successfully.','ok');
+}
+const outputNames={none:'Disabled',plus:'Start',minus:'Back',L:'LB',R:'RB',ZL:'LT',ZR:'RT',L3:'LS click',R3:'RS click',menu:'Menu',home:'Home'};
+const outputs=Object.entries(ULTIMATE_BT_BASIC_OUTPUT_CODES);
+const hex=n=>'0x'+n.toString(16).padStart(8,'0');
+function draftKey(section,field){return selected+':'+section+':'+field;}
+function stage(section,field,value,original){
+  const key=draftKey(section,field);
+  if(JSON.stringify(value)===JSON.stringify(original))drafts.delete(key);
+  else drafts.set(key,{profile:selected,section,field,value});
+  setBusyControls();
+}
+function valueOf(section,field,original){return drafts.get(draftKey(section,field))?.value??original;}
+function label(text,child){const el=document.createElement('label');el.append(text,child);return el;}
+function tile(){const e=document.createElement('div');e.className='tile';return e;}
+function render(){
+  if(!snapshot)return;
+  $('profiles').replaceChildren(...snapshot.profiles.map((p,i)=>{
+    const b=document.createElement('button');b.textContent='Profile '+(i+1)+(snapshot.activeProfile===i?' •':'')+(p.state!=='enabled'?' ('+p.state+')':'');
+    b.setAttribute('aria-pressed',String(i===selected));b.onclick=()=>{if(!busy){selected=i;render();}};return b;
+  }));
+  const p=snapshot.profiles[selected];
+  $('profileInfo').textContent=p.state==='enabled'?'Editing stored slot '+(selected+1)+(snapshot.activeProfile===selected?' · active on device':' · not currently active'):'This slot is '+p.state+' and cannot be edited.';
+  const available=section=>writable()&&p.state==='enabled'&&p.sectionFlags[section]===ULTIMATE_BT_PROFILE_ENABLED;
+  $('mappings').replaceChildren(...ULTIMATE_BT_PHYSICAL_BUTTONS.map((button,i)=>{
+    const original=p.mappings[i], known=outputs.find(([,code])=>code===original)?.[0];
+    const s=document.createElement('select');
+    if(!known)s.add(new Option('Preserve '+hex(original),'',true,true));
+    for(const [name] of outputs)s.add(new Option(outputNames[name]??name,name));
+    s.value=valueOf('mappings',button,known??'');
+    s.disabled=!available('mapping');
+    s.onchange=()=>stage('mappings',button,s.value,known??'');
+    return label(button,s);
+  }));
+  $('vibration').replaceChildren(...['left','right'].map(side=>{
+    const t=tile(),s=document.createElement('select'),raw=p.vibration[side];
+    const n=Math.round(raw*5),known=Number.isFinite(raw)&&n>=0&&n<=5&&Math.abs(raw-n/5)<1e-5;
+    if(!known)s.add(new Option('Preserve raw value',''));
+    for(let i=0;i<=5;i++)s.add(new Option(i+' / 5 ('+(i*20)+'%)',String(i)));
+    s.value=String(valueOf('vibration',side,known?n:''));s.disabled=!available('vibration');
+    s.onchange=()=>stage('vibration',side,s.value===''?'':Number(s.value),known?n:'');
+    t.append(label(side+' motor',s));return t;
+  }));
+  for(const [section,max] of [['sticks',128],['triggers',255]]){
+    $(section).replaceChildren(...['left','right'].map(side=>{
+      const t=tile(),r=document.createElement('div');r.className='range';
+      const original=p[section][side],v=valueOf(section,side,original);
+      const inputs=['start','end'].map(k=>{const i=document.createElement('input');i.type='number';i.min='0';i.max=String(max);i.step='1';i.value=String(v[k]);i.disabled=!available(section);return i;});
+      for(const i of inputs)i.onchange=()=>{
+        const range={start:inputs[0].valueAsNumber,end:inputs[1].valueAsNumber};
+        if(!Number.isInteger(range.start)||!Number.isInteger(range.end)||range.start<0||range.end>max||range.start>=range.end){
+          status('Invalid '+section+' range: start must be lower than end, within 0–'+max+'.','error');render();return;
+        }
+        stage(section,side,range,original);
+      };
+      r.append(label('Start',inputs[0]),label('End',inputs[1]));const h=document.createElement('h3');h.textContent=side+' '+(section==='sticks'?'stick':'trigger');t.append(h,r);return t;
+    }));
+  }
+  $('advanced').textContent='Preserved: feature flags '+hex(p.featureBits)+', '+p.macroCount+' macro entries, profile names and unknown data.';
+  setBusyControls();
+}
+function edits(){
+  const byProfile=new Map();
+  for(const d of drafts.values()){
+    const e=byProfile.get(d.profile)??{profile:d.profile};
+    (e[d.section]??={})[d.field]=d.value;byProfile.set(d.profile,e);
+  }
+  return [...byProfile.values()];
+}
+function backup(){
+  if(!snapshot)return;
+  const name='ultimate-bt-'+session.kind+'-backup-'+Date.now()+'.bin';
+  download(snapshot.raw,name,'application/octet-stream');backupSaved=true;
+  record('backup_requested',{name,size:snapshot.raw.length});setBusyControls();
+}
+async function apply(){
+  if(!writable()||!drafts.size)throw Error('No writable pending changes.');
+  if(!backupSaved){backup();status('Backup download requested. Verify it was saved, then click Apply again.');return;}
+  const original=snapshot,current=session,changes=edits();
+  const expected=editUltimateBtProfiles(original.raw,changes);
+  if(eq(original.raw,expected)){drafts.clear();render();return;}
+  if(!confirm('Confirm that the original backup was saved. Commit '+drafts.size+' change(s) to the controller? Keep this tab open and the controller connected.'))return;
+  status('Writing and verifying configuration…');record('write_start',{changes});
+  try{
+    const updated=await current.writeProfileEdits(original.raw,changes);
+    if(session!==current||!eq(expected,updated.raw))throw Error('Unexpected committed record.');
+    snapshot=updated;drafts.clear();backupSaved=false;record('write_verified',{size:updated.raw.length});
+    render();status('Saved to controller and verified by readback.','ok');
+  }catch(e){uncertain=true;record('write_uncertain',{error:String(e)});throw e;}
+}
+function drawSample(d){
+  for(const [side,stick] of [['left',d.leftStick],['right',d.rightStick]]){
+    $(side+'Dot').style.left=(5+90*stick.x/255)+'%';
+    $(side+'Dot').style.top=(5+90*stick.y/255)+'%';
+    $(side+'Axes').textContent='X '+stick.x+' · Y '+stick.y;
+  }
+  for(const [id,value] of [['lt',d.leftTrigger],['rt',d.rightTrigger]]){$(id).value=value;$(id+'Val').textContent=value;}
+  $('buttons').textContent='Buttons: '+hex(d.buttonMask)+' · P1 '+(d.p1?'on':'off')+' · P2 '+(d.p2?'on':'off');
+}
+async function stopTest(){testing=false;await testTask;}
+function toggleTest(){
+  if(testing){testing=false;setBusyControls();return;}
+  if(busy||!session||testTask)return;
+  testing=true;setBusyControls();
+  const current=session;
+  testTask=(async()=>{
+    let n=0,started=performance.now();
+    try{
+      while(testing&&session===current&&!document.hidden){
+        const d=await current.readDiagnostics();
+        if(!testing||session!==current)break;
+        drawSample(d);n++;$('rate').textContent=(n*1000/Math.max(1,performance.now()-started)).toFixed(1)+' samples/s';
+        await sleep(35);
+      }
+    }catch(e){status(String(e),'error');record('diagnostic_error',{error:String(e)});}
+    finally{testing=false;testTask=undefined;setBusyControls();}
+  })();
+}
+function clearSession(){
+  io?.close('Session closed');device=session=io=snapshot=version=undefined;
+  drafts.clear();backupSaved=false;uncertain=false;testing=false;awaitingHid=false;discovery=false;wantedKind=undefined;
+  $('deviceInfo').textContent='';$('pad').hidden=true;
+}
+async function disconnect(){
+  if(drafts.size&&!confirm('Discard unapplied changes and disconnect?'))return;
+  await stopTest();
+  const d=device,s=session;
+  if(!s){
+    if(awaitingHid)status('Configuration mode may still be active. Reconnect the controller physically to restore normal operation.');
+    else status('Disconnected.');
+    clearSession();return;
+  }
+  let sent=false;
+  try{await s.exit();sent=true;record('exit_sent');}
+  catch(e){
+    record('exit_warning',{error:String(e)});
+    // Best-effort recovery of a dead exchange transport: the only command
+    // permitted here is the already validated fixed exit report.
+    if(d.opened){try{const r=buildUltimateBtExitRequest();await d.sendReport(r[0],r.slice(1));sent=true;record('exit_recovery_sent');}catch(error){record('exit_recovery_error',{error:String(error)});}}
+  }finally{io?.close('Session closed');if(d.opened)try{await d.close();}catch{};clearSession();}
+  status(sent?'Exit sent. Controller should return to normal gamepad mode.':'Exit could not be confirmed. Reconnect the controller physically. ',sent?'ok':'error');
+}
+navigator.hid?.addEventListener('disconnect',e=>{
+  if(e.device!==device)return;
+  record('device_disconnected');clearSession();status('Configuration device disconnected.','');setBusyControls();
+});
+$('connect').onclick=()=>run(beginConnect);
+$('authorize').onclick=()=>run(authorize);
+$('disconnect').onclick=()=>run(disconnect);
+$('reload').onclick=()=>run(async()=>{if(drafts.size&&!confirm('Discard pending changes and reload?'))return;await readProfiles();});
+$('discard').onclick=()=>{drafts.clear();render();};
+$('backup').onclick=backup;
+$('apply').onclick=()=>run(apply);
+$('diagnostics').onclick=toggleTest;
+$('saveLog').onclick=()=>download(JSON.stringify(records,null,2),'ultimate-bt-local-'+Date.now()+'.json','application/json');
+window.addEventListener('beforeunload',event=>{
+  if(session||awaitingHid||busy){event.preventDefault();event.returnValue='';}
+});
+record('environment',{webhid:!!navigator.hid,gamepad:!!navigator.getGamepads,secure:isSecureContext});
+setBusyControls();requestAnimationFrame(poll);
