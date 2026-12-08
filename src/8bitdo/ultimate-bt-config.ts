@@ -173,7 +173,8 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       const records = decodeMacros(config.raw, a);
       // Do not change unfamiliar layouts or analog macros.
       const count = records.filter(r => r.trigger !== 0).length;
-      if (config.raw[a + 4] !== count || records.some(r => !r.valid || (r.trigger === 0 && r.stepCount !== 0)))
+      if (config.raw[a + 4] !== count || records.some((r, n) => !r.valid ||
+          (r.trigger === 0 && r.stepCount !== 0) || ((r.trigger !== 0) !== (n < count))))
         throw new RangeError("Unrecognized macro layout");
       const digitalKeys = Object.values(ULTIMATE_BT_BASIC_OUTPUT_CODES).filter(n => n > 0 && n <= 0xffff);
       const triggers = [...digitalKeys, 0x02000000, 0x04000000];
@@ -201,9 +202,14 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
         config.raw[o + 94] = macro.steps.length;
         // Inactive step storage and padding are deliberately preserved.
       }
-      const after = decodeMacros(config.raw, a).filter(r => r.trigger !== 0);
-      if (new Set(after.map(r => r.trigger)).size !== after.length) throw new RangeError("Duplicate macro triggers");
-      config.raw[a + 4] = after.length;
+      const after = decodeMacros(config.raw, a);
+      const active = after.filter(r => r.trigger !== 0);
+      if (new Set(active.map(r => r.trigger)).size !== active.length) throw new RangeError("Duplicate macro triggers");
+      // Firmware scans only [0,total_cnt), not all four records. Do not
+      // write a sparse array or silently relocate unrecognized macro records.
+      if (after.some((r, n) => (r.trigger !== 0) !== (n < active.length)))
+        throw new RangeError("Macro slots must be contiguous: add from the first empty slot and remove from the last active slot");
+      config.raw[a + 4] = active.length;
     }
     if (edit.mappings !== undefined) {
       requireSection("mapping");

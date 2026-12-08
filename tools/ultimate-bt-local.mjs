@@ -172,7 +172,7 @@ async function readProfiles(){
   if(session!==current)throw Error('Device disconnected.');
   snapshot=config;drafts.clear();backupSaved=false;
   if(config.activeProfile!==null)selected=config.activeProfile;
-  record('configuration',{size:config.raw.length,mode:config.gamepadMode,active:config.activeProfile,profiles:config.profiles.map(p=>({state:p.state,mappings:p.mappings,vibration:p.vibration,sticks:p.sticks,triggers:p.triggers}))});
+  record('configuration',{size:config.raw.length,mode:config.gamepadMode,active:config.activeProfile,profiles:config.profiles.map(p=>({state:p.state,mappings:p.mappings,vibration:p.vibration,sticks:p.sticks,triggers:p.triggers,macroCount:p.macroCount,macros:p.macros,featureBits:p.featureBits}))});
   render();status('Connected. Configuration read successfully.','ok');
 }
 const outputNames={none:'Disabled',plus:'Start',minus:'Back',L:'LB',R:'RB',ZL:'LT',ZR:'RT',L3:'LS click',R3:'RS click',menu:'Menu',home:'Home'};
@@ -274,7 +274,11 @@ function render(){
   setBusyControls();
 }
 const digitalOutputs=outputs.filter(([,n])=>n<=0xffff);
-const macroTriggers=[...digitalOutputs.filter(([,n])=>n!==0),['P1 raw trigger',0x02000000],['P2 raw trigger',0x04000000]];
+// The standard firmware compares raw physical buttons before applying the
+// profile's output mapping. Do not use the Xbox output labels for triggers.
+const physicalMacroNames={A:'Physical A (right)',B:'Physical B (bottom)',X:'Physical X (top)',Y:'Physical Y (left)',L:'Physical L',R:'Physical R',ZL:'Physical ZL',ZR:'Physical ZR'};
+const macroTriggers=[...digitalOutputs.filter(([,n])=>n!==0).map(([name,n])=>[physicalMacroNames[name]??name,n]),['Paddle raw 0x02000000',0x02000000],['Paddle raw 0x04000000',0x04000000]];
+const macroStepOptions=digitalOutputs.map(([name,n])=>[name==='none'?'Neutral / release':physicalMacroNames[name]??name,n]);
 const namedOutput=name=>outputNames[name]??name;
 function macroSelect(values,value){
   const s=document.createElement('select');
@@ -282,7 +286,12 @@ function macroSelect(values,value){
   s.value=String(value);return s;
 }
 function renderMacros(p,enabled){
-  const layoutOK=p.macroCount===p.macros.filter(m=>m.trigger!==0).length&&p.macros.every(m=>m.valid&&(m.trigger!==0||m.stepCount===0));
+  const layoutOK=p.macroCount===p.macros.filter(m=>m.trigger!==0).length&&p.macros.every((m,n)=>m.valid&&(m.trigger!==0||m.stepCount===0)&&((m.trigger!==0)===(n<p.macroCount)));
+  const effective=p.macros.map((m,i)=>{
+    const key=draftKey('macros',String(i));
+    return drafts.has(key)?drafts.get(key).value:m.trigger?{trigger:m.trigger,steps:m.steps}:null;
+  });
+  const firstEmpty=effective.findIndex(m=>!m),lastActive=effective.findLastIndex(m=>!!m);
   $('macros').replaceChildren(...p.macros.map((m,index)=>{
     const t=tile();t.classList.add('stack');
     const title=document.createElement('h3');title.textContent='Macro '+(index+1);t.append(title);
@@ -293,26 +302,28 @@ function renderMacros(p,enabled){
     if(!safe){const desc=document.createElement('p');desc.textContent='Read-only · trigger '+hex(m.trigger)+' · '+m.stepCount+' steps';t.append(desc);return t;}
     const change=value=>{stage('macros',String(index),value,original);render();};
     if(!current){
-      const b=document.createElement('button');b.textContent='Add digital macro';b.onclick=()=>change({trigger:0x2000,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:0}]});t.append(b);return t;
+      const b=document.createElement('button');b.textContent='Add digital macro';b.disabled=index!==firstEmpty;
+      // A deliberately slow, observable first test, with neutral intervals.
+      b.onclick=()=>change({trigger:0x2000,steps:[{timingIndex:500,keyMask:0x200,digitalJoy:0},{timingIndex:500,keyMask:0,digitalJoy:0},{timingIndex:500,keyMask:0x100,digitalJoy:0},{timingIndex:500,keyMask:0,digitalJoy:0}]});t.append(b);return t;
     }
     const clone=()=>({trigger:current.trigger,steps:current.steps.map(s=>({...s}))});
     const trig=macroSelect(macroTriggers,current.trigger);
     trig.onchange=()=>{const v=clone();v.trigger=Number(trig.value);change(v);};
-    t.append(label('Trigger (raw code)',trig));
+    t.append(label('Physical trigger (before remapping)',trig));
     current.steps.forEach((step,i)=>{
       const row=document.createElement('div');row.className='range';
-      const s=macroSelect(digitalOutputs,step.keyMask);
+      const s=macroSelect(macroStepOptions,step.keyMask);
       s.onchange=()=>{const v=clone();v.steps[i].keyMask=Number(s.value);change(v);};
       const n=document.createElement('input');n.type='number';n.min='0';n.max='65535';n.step='1';n.value=String(step.timingIndex);
       n.onchange=()=>{if(!Number.isInteger(n.valueAsNumber)||n.valueAsNumber<0||n.valueAsNumber>65535){status('Invalid timing index.','error');render();return;}const v=clone();v.steps[i].timingIndex=n.valueAsNumber;change(v);};
       const del=document.createElement('button');del.textContent='Remove';del.disabled=current.steps.length===1;
       del.onclick=()=>{const v=clone();v.steps.splice(i,1);change(v);};
-      row.append(label('Step '+(i+1),s),label('Timing index',n),del);t.append(row);
+      row.append(label('Step '+(i+1),s),label('Duration (raw value)',n),del);t.append(row);
     });
     const row=document.createElement('div');row.className='actions';
     const add=document.createElement('button');add.textContent='Add step';add.disabled=current.steps.length>=18;
-    add.onclick=()=>{const v=clone();v.steps.push({timingIndex:50,keyMask:0,digitalJoy:0});change(v);};
-    const del=document.createElement('button');del.textContent='Remove macro';del.onclick=()=>change(null);
+    add.onclick=()=>{const v=clone();v.steps.push({timingIndex:500,keyMask:0,digitalJoy:0});change(v);};
+    const del=document.createElement('button');del.textContent='Remove macro';del.disabled=index!==lastActive;del.onclick=()=>change(null);
     row.append(add,del);t.append(row);return t;
   }));
 }

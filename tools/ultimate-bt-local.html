@@ -32,7 +32,7 @@
 <div class="bar"><h3>Profile management</h3><small>Initialized slots only</small></div>
 <div class="grid"><div class="tile"><label>Profile name <input id="profileName" type="text" maxlength="31" style="width:100%"></label></div><div class="tile"><label>Copy ordinary settings from <select id="copySource"></select></label><button id="copyProfile">Stage copy</button></div></div>
 <div class="bar"><h3>Digital macros</h3><small>Experimental · raw timing indices</small></div>
-<p class="warning">Macro timing units and trigger behavior are not hardware-verified. Existing analog or unfamiliar macros remain read-only. Edit only if you intend to test a macro.</p>
+<p class="warning">Trigger names are physical Nintendo labels, not remapped Xbox outputs. Steps use firmware button codes and may pass through the profile mapping. Duration is a raw timer value (likely milliseconds, not yet measured). Test after exiting configuration mode with the correct profile LED selected. Existing analog or unfamiliar macros remain read-only.</p>
 <div id="macros" class="stack"></div>
 <p id="advanced" class="muted"></p>
 </div>

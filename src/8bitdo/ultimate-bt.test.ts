@@ -348,3 +348,13 @@ test("receiver battery candidate is separate from verified telemetry",()=>{
   bytes[23]=255;
   assert.equal(parseUltimateBtDiagnostics(parseUltimateBtResponse(reply(3,24,0,bytes))!,"receiver").receiverBatteryCandidatePercent,undefined);
 });
+
+ test("macro firmware scans a dense active prefix, reject sparse slot edits",()=>{
+  const data=syntheticRecord(),v=new DataView(data.buffer);
+  v.setUint32(476,ULTIMATE_BT_PROFILE_ENABLED,true);
+  const macro={trigger:0x2000,steps:[{timingIndex:500,keyMask:0x200,digitalJoy:0}]};
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{1:macro}}]),/contiguous/);
+  const dense=editUltimateBtProfiles(data,[{profile:0,macros:{0:macro,1:{...macro,trigger:0x1000}}}]);
+  assert.throws(()=>editUltimateBtProfiles(dense,[{profile:0,macros:{0:null}}]),/contiguous/);
+  assert.equal(parseUltimateBtConfiguration(editUltimateBtProfiles(dense,[{profile:0,macros:{1:null}}])).profiles[0].macroCount,1);
+});
