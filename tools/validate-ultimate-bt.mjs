@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Linux-only validator. Read-only unless an explicit wired paddle-write test is requested. */
+/** Linux-only validator. Read-only unless an explicit paddle-write test is requested. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -14,9 +14,10 @@ const { values } = parseArgs({ options: {
   extended: { type: 'boolean' }, stay: { type: 'boolean' }, help: { type: 'boolean' },
   'receiver-windows-init': { type: 'boolean' },
   'expect-p1': { type: 'string' }, 'write-p1': { type: 'string' },
+  'wired-reference': { type: 'string' },
 } });
 if (values.help) {
-  console.log('Usage: node tools/validate-ultimate-bt.mjs --out DIR [--seconds 0..30] [--extended] [--stay] [--receiver-windows-init] [--expect-p1 0x1000|0x2000] [--write-p1 0x1000|0x2000]');
+  console.log('Usage: node tools/validate-ultimate-bt.mjs --out DIR [--seconds 0..30] [--extended] [--stay] [--receiver-windows-init] [--expect-p1 0x1000|0x2000] [--write-p1 0x1000|0x2000] [--wired-reference FILE]');
   process.exit(0);
 }
 const seconds = Number(values.seconds);
@@ -54,10 +55,14 @@ const parseCode = value => {
 };
 const expectedP1 = parseCode(values['expect-p1']), writeP1 = parseCode(values['write-p1']);
 const device = discover();
-if (writeP1 !== undefined && (device.kind !== 'wired' || !values.extended || expectedP1 === undefined ||
-    writeP1 === expectedP1 || seconds !== 0 || values.stay)) {
-  throw new Error('Write requires wired --extended, different --expect-p1 and --write-p1 codes, no diagnostics or --stay');
+if (writeP1 !== undefined && (expectedP1 === undefined ||
+    writeP1 === expectedP1 || seconds !== 0 || values.stay ||
+    (device.kind === 'wired' ? !values.extended : !values['receiver-windows-init'] || !values['wired-reference']))) {
+  throw new Error('Write requires distinct expected/new codes, no diagnostics or --stay; wired --extended, or receiver --receiver-windows-init --wired-reference FILE');
 }
+if (values['wired-reference'] && device.kind !== 'receiver') throw new Error('Wired reference is for receiver validation');
+const wiredReference = values['wired-reference'] ? fs.readFileSync(values['wired-reference']) : undefined;
+if (wiredReference && wiredReference.length !== 1940) throw new Error('Wired reference must be the full 1940-byte configuration');
 if (values.extended && device.kind !== 'wired') throw new Error('Extended reads are wired-only');
 if (values['receiver-windows-init'] && device.kind !== 'receiver') throw new Error('Receiver initialization is receiver-only');
 fs.mkdirSync(values.out, { mode: 0o700 }); // no overwriting previous captures
@@ -122,6 +127,12 @@ try {
     console.log('Profile', i + 1, { state: p.state, vibration: p.vibration, sticks: p.sticks, triggers: p.triggers,
       featureBits: '0x' + p.featureBits.toString(16), mappings, macroCount: p.macroCount });
   }
+  if (wiredReference) {
+    const reference = Buffer.from(wiredReference.subarray(0, 1652));
+    reference.set(config.raw.subarray(18, 20), 18); // active slot may legitimately change
+    if (!reference.equals(Buffer.from(config.raw))) throw new Error('Receiver differs from saved wired configuration; no write sent');
+    console.log('Receiver matches independent wired reference (except active slot).');
+  }
   if (expectedP1 !== undefined) {
     if (config.profiles[0].mappings[18] !== expectedP1) throw new Error('Profile 1 P1 does not match expected value; no write sent');
     console.log('Profile 1 P1 verified:', '0x' + expectedP1.toString(16));
@@ -132,9 +143,11 @@ try {
     const backup = fs.openSync(path.join(values.out, 'configuration.bin'), 'r+');
     try { fs.fsyncSync(backup); } finally { fs.closeSync(backup); }
     console.log('EXPERIMENTAL PERSISTENT WRITE: profile 1 P1 only. Backup:', path.join(values.out, 'configuration.bin'));
-    const updated = await session.experimentalWriteWiredP1(config.raw, writeP1);
+    const updated = device.kind === 'wired'
+      ? await session.experimentalWriteWiredP1(config.raw, writeP1)
+      : await session.experimentalWriteReceiverP1(config.raw, wiredReference, writeP1);
     fs.writeFileSync(path.join(values.out, 'configuration-after.bin'), updated.raw, { mode: 0o600 });
-    console.log('Commit and full readback verified. Reconnect to verify persistence before restoring.');
+    console.log('Commit and full readback verified. Reconnect to verify persistence.');
   }
   if (seconds) {
     console.log('GO: move sticks, triggers, press buttons and paddles.');
@@ -150,8 +163,11 @@ try {
 } catch (e) { failed = true; console.error(e); event('error', { error: String(e) }); }
 finally {
   if (session && !values.stay) {
+    // A report-state ACK may be lost even when the subsequent exit report
+    // succeeds. Always verify the actual device state, including on errors.
+    try { await session.exit(); }
+    catch (e) { console.warn('Exit exchange warning:', e); event('exit_warning', { error: String(e) }); }
     try {
-      await session.exit();
       const until = performance.now() + 6000;
       let restored = false;
       while (performance.now() < until) {
@@ -164,7 +180,7 @@ finally {
       }
       event('exit_result', { restored, port: path.basename(device.usb) });
       if (restored) console.log('XInput restored (3106) on the same USB port.');
-      else { failed = true; console.error('Exit sent but XInput not observed within 6 seconds; replug if needed.'); }
+      else { failed = true; console.error('XInput not observed within 6 seconds; replug if needed.'); }
     }
     catch (e) { failed = true; console.error('Exit not confirmed; replug if needed:', e); event('exit_error', { error: String(e) }); }
   }

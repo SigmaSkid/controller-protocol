@@ -135,10 +135,34 @@ export class UltimateBtSession {
    * partial staging or an uncertain commit may have changed device state.
    */
   experimentalWriteWiredP1(original: Uint8Array, outputCode: number) {
+    if (this.kind !== "wired") return Promise.reject(new Error("Unsupported experimental write"));
+    return this.experimentalWriteP1(original, outputCode);
+  }
+
+  /**
+   * Receiver 1.04 experiment. The reference must come from an independently
+   * verified wired snapshot of this controller. Do not retry failed writes.
+   */
+  experimentalWriteReceiverP1(original: Uint8Array, wiredReference: Uint8Array, outputCode: number) {
+    if (this.kind !== "receiver" || wiredReference.length !== ULTIMATE_BT_EXTENDED_SIZE ||
+        original.length !== ULTIMATE_BT_CONFIG_SIZE) {
+      return Promise.reject(new Error("Unsupported experimental receiver write"));
+    }
+    const reference = Uint8Array.from(wiredReference.subarray(0, ULTIMATE_BT_CONFIG_SIZE));
+    const baseline = Uint8Array.from(original);
+    // The active slot is a volatile device state; every other byte must agree.
+    reference.set(baseline.subarray(18, 20), 18);
+    if (!equal(reference, baseline)) return Promise.reject(new Error("Receiver snapshot differs from wired reference; no write sent"));
+    return this.experimentalWriteP1(baseline, outputCode);
+  }
+
+  private experimentalWriteP1(original: Uint8Array, outputCode: number) {
     const baseline = Uint8Array.from(original);
     return this.serial(async () => {
-      if (this.kind !== "wired" || baseline.length !== ULTIMATE_BT_EXTENDED_SIZE ||
-          ![0x1000, 0x2000].includes(outputCode)) throw new Error("Unsupported experimental write");
+      const size = this.kind === "wired" ? ULTIMATE_BT_EXTENDED_SIZE : ULTIMATE_BT_CONFIG_SIZE;
+      if (baseline.length !== size || ![0x1000, 0x2000].includes(outputCode)) {
+        throw new Error("Unsupported experimental write");
+      }
       const originalConfig = parseUltimateBtConfiguration(baseline);
       const oldCode = originalConfig.profiles[0].mappings[18];
       if (originalConfig.gamepadMode !== 3 || ![0x1000, 0x2000].includes(oldCode) ||
@@ -147,12 +171,22 @@ export class UltimateBtSession {
       this.assertConnected();
       const versionRaw = await this.io.exchange(buildUltimateBtVersionRequest(),
         r => r.length === 64 && r[0] === 2 && r[1] === 0x22, 700);
-      if (parseUltimateBtVersion(versionRaw, this.kind).firmware !== 111) throw new Error("Experimental write requires controller firmware 1.11");
-      await this.ensureOpen();
-      if (this.reportsEnabled !== false) await this.state(false);
-      if (!equal(await this.readBytes(ULTIMATE_BT_EXTENDED_SIZE), baseline)) {
-        throw new Error("Configuration changed since backup; refusing to write");
+      const expectedFirmware = this.kind === "wired" ? 111 : 104;
+      if (parseUltimateBtVersion(versionRaw, this.kind).firmware !== expectedFirmware) {
+        throw new Error("Unexpected firmware for experimental write");
       }
+      await this.ensureOpen();
+      // The Windows receiver trace uses report-state 1 for writes and reads.
+      const reports = this.kind === "receiver";
+      if (this.reportsEnabled !== reports) await this.state(reports);
+      const verify = async (expected: Uint8Array) => {
+        const count = this.kind === "receiver" ? 2 : 1;
+        for (let i = 0; i < count; i++) {
+          if (!equal(await this.readBytes(size, performance.now() + 10000), expected)) return false;
+        }
+        return true;
+      };
+      if (!await verify(baseline)) throw new Error("Configuration changed since backup; refusing to write");
       // Captured standard transfer: cmd 1, 37 chunks, then cmd 6/sub 0x15.
       // Write acknowledgements carry length/offset/total but no payload CRC
       // that can be trusted as proof of the staged data.
@@ -162,14 +196,14 @@ export class UltimateBtSession {
           r => r.total === ULTIMATE_BT_CONFIG_SIZE && r.offset === offset && r.data.length === length);
         offset += length;
       }
-      // Read the whole 1940-byte RAM record back BEFORE saving flash.
-      if (!equal(await this.readBytes(ULTIMATE_BT_EXTENDED_SIZE), next)) {
+      // Never commit without verifying the complete accessible staged record.
+      // Receiver staging readback is not yet hardware-validated.
+      if (!await verify(next)) {
         throw new Error("Staged configuration differs; commit NOT sent. Reconnect and inspect before retrying.");
       }
       await this.response(buildUltimateBtCommitRequest(), 6, r => r.data.length === 0);
-      const committed = await this.readBytes(ULTIMATE_BT_EXTENDED_SIZE);
-      if (!equal(committed, next)) throw new Error("Commit sent but readback differs; inspect backup and reconnect, do not retry blindly");
-      return parseUltimateBtConfiguration(committed);
+      if (!await verify(next)) throw new Error("Commit sent but readback differs; inspect backup and reconnect, do not retry blindly");
+      return parseUltimateBtConfiguration(next);
     });
   }
   readDiagnostics() {

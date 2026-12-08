@@ -165,13 +165,14 @@ test("write framing matches captured standard transfer and commit", () => {
   assert.deepEqual(buildUltimateBtCommitRequest().slice(0, 19), hex("81110406001500000000000000000000000000"));
   assert.throws(() => buildUltimateBtWriteRequest(1651, new Uint8Array(2)), RangeError);
 });
-function writableMock(corruptStage = false) {
-  const original = new Uint8Array(1940).fill(255); original.set(syntheticRecord());
+function writableMock(corruptStage = false, receiver = false) {
+  const original = new Uint8Array(receiver ? 1652 : 1940).fill(255); original.set(syntheticRecord());
+  const firmware = version.slice(); if (receiver) firmware[2] = 104;
   const working = original.slice(), commands: number[] = [];
   let committed = false;
   const io: UltimateBtHidTransport = {
     async exchange(request, accepts) {
-      if (request[2] === 0) { assert.equal(accepts(version), true); return version; }
+      if (request[2] === 0) { assert.equal(accepts(firmware), true); return firmware; }
       const v = new DataView(request.buffer, request.byteOffset, request.byteLength);
       const cmd = v.getUint16(3, true), total = v.getUint32(11, true);
       const offset = v.getUint32(15, true), length = v.getUint16(7, true);
@@ -185,6 +186,7 @@ function writableMock(corruptStage = false) {
         payload = working.slice(offset, offset + length);
       } else if (cmd === 6) { committed = true; }
       const r = reply(cmd, total, offset, payload);
+      if (receiver && (cmd === 1 || cmd === 2)) r[8] ^= 0xff;
       assert.equal(accepts(r), true); return r;
     },
     async send() {},
@@ -208,4 +210,37 @@ test("receiver writes are rejected without sending any commands", async () => {
   const mock = writableMock();
   await assert.rejects(new UltimateBtSession(mock.io, "receiver").experimentalWriteWiredP1(mock.original, 0x2000), /Unsupported/);
   assert.equal(mock.commands.length, 0);
+});
+
+test("receiver experiment checks wired reference and twice verifies each write stage", async () => {
+  const mock = writableMock(false, true);
+  const reference = new Uint8Array(1940).fill(255); reference.set(mock.original);
+  const result = await new UltimateBtSession(mock.io, "receiver").experimentalWriteReceiverP1(mock.original, reference, 0x2000);
+  assert.deepEqual(result.raw, editUltimateBtMapping(mock.original, 0, "P1", 0x2000));
+  assert.equal(mock.commands.filter(c => c === 2).length, 37 * 6);
+  assert.equal(mock.commands.filter(c => c === 1).length, 37);
+  assert.equal(mock.commands.filter(c => c === 6).length, 1);
+});
+test("receiver reference mismatch is rejected before any command", async () => {
+  const mock = writableMock(false, true);
+  const reference = new Uint8Array(1940).fill(255); reference.set(mock.original); reference[300] ^= 1;
+  await assert.rejects(new UltimateBtSession(mock.io, "receiver").experimentalWriteReceiverP1(mock.original, reference, 0x2000), /differs from wired reference/);
+  assert.equal(mock.commands.length, 0);
+});
+test("receiver staging mismatch does not commit", async () => {
+  const mock = writableMock(true, true);
+  const reference = new Uint8Array(1940).fill(255); reference.set(mock.original);
+  await assert.rejects(new UltimateBtSession(mock.io, "receiver").experimentalWriteReceiverP1(mock.original, reference, 0x2000), /commit NOT sent/);
+  assert.equal(mock.committed(), false);
+});
+test("exit still sends mode restoration when report-state acknowledgement is lost", async () => {
+  let sent = false;
+  const io: UltimateBtHidTransport = {
+    async exchange() { throw new Error("ACK timeout"); },
+    async send(request) { assert.deepEqual(request, buildUltimateBtExitRequest()); sent = true; },
+  };
+  const session = new UltimateBtSession(io, "wired");
+  await assert.rejects(session.exit(), /ACK timeout/);
+  assert.equal(sent, true);
+  await session.exit();
 });
