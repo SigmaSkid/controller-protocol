@@ -27,6 +27,13 @@
 <div class="bar"><h3>Vibration</h3><small>Six intensity levels, 0–5</small></div><div id="vibration" class="grid"></div>
 <div class="bar"><h3>Analog sticks</h3><small>Inner / outer endpoints (0–128 raw units)</small></div><div id="sticks" class="grid"></div>
 <div class="bar"><h3>Triggers</h3><small>Start / end (0–255 raw units)</small></div><div id="triggers" class="grid"></div>
+<div class="bar"><h3>Special features</h3><small>Experimental firmware flags</small></div><div id="features" class="grid"></div>
+<p class="muted">Deadzone bypass is not exposed until bit 0x1000 polarity is verified.</p>
+<div class="bar"><h3>Profile management</h3><small>Initialized slots only</small></div>
+<div class="grid"><div class="tile"><label>Profile name <input id="profileName" type="text" maxlength="31" style="width:100%"></label></div><div class="tile"><label>Copy ordinary settings from <select id="copySource"></select></label><button id="copyProfile">Stage copy</button></div></div>
+<div class="bar"><h3>Digital macros</h3><small>Experimental · raw timing indices</small></div>
+<p class="warning">Macro timing units and trigger behavior are not hardware-verified. Existing analog or unfamiliar macros remain read-only. Edit only if you intend to test a macro.</p>
+<div id="macros" class="stack"></div>
 <p id="advanced" class="muted"></p>
 </div>
 </section>
@@ -35,13 +42,13 @@
 <div class="grid">
 <div class="tile"><h3>Left stick</h3><div class="stick"><div id="leftDot" class="dot"></div></div><p id="leftAxes" class="muted">—</p></div>
 <div class="tile"><h3>Right stick</h3><div class="stick"><div id="rightDot" class="dot"></div></div><p id="rightAxes" class="muted">—</p></div>
-<div class="tile stack"><h3>Triggers</h3><label>Left <span id="ltVal">—</span><progress id="lt" max="255" value="0"></progress></label><label>Right <span id="rtVal">—</span><progress id="rt" max="255" value="0"></progress></label><p id="buttons">Buttons: —</p><p id="rate" class="muted"></p></div>
+<div class="tile stack"><h3>Triggers</h3><label>Left <span id="ltVal">—</span><progress id="lt" max="255" value="0"></progress></label><label>Right <span id="rtVal">—</span><progress id="rt" max="255" value="0"></progress></label><p id="buttons">Buttons: —</p><p id="rate" class="muted"></p><p id="battery" class="muted">Battery: not sampled</p></div>
 </div>
 </section>
 <section class="stack sticky">
 <div class="bar"><h2 id="changes">No pending changes</h2><div class="actions"><button id="reload">Read again</button><button id="discard">Discard changes</button><button id="backup">Download backup</button><button id="apply" class="primary" disabled>Apply to controller</button></div></div>
 <p id="saveInfo" class="muted">Edits are staged locally. Only Apply writes to the controller.</p>
-<p class="warning">P1 A/B remapping is hardware-verified. Other mappings, vibration and analog range edits are experimental. Macros, feature flags, profile creation/deletion, calibration and Switch mode are not editable here.</p>
+<p class="warning">Paddle remapping, vibration and range persistence have been tested over the receiver. Feature flags, names, copies and digital macros are experimental. Profile creation/deletion, calibration and Switch mode remain unsupported.</p>
 </section>
 </div>
 <section><details><summary>Protocol log / diagnostics</summary><div class="actions"><button id="saveLog">Download JSON log</button></div><pre id="log"></pre></details></section>

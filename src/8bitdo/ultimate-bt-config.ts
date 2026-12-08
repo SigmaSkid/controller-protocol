@@ -24,6 +24,33 @@ export function parseUltimateBtConfigHeader(data: Uint8Array) {
   return { profileStates, storedChecksum: v.getUint32(12, true), gamepadMode, rawSlot,
     activeProfile: rawSlot < 3 ? rawSlot : null };
 }
+/** Candidate flag meanings from independent protocol research; preserve other bits.
+ * 0x1000 polarity remains unverified, so it is intentionally not writable. */
+export const ULTIMATE_BT_FEATURE_BITS = {
+  invertLeftX: 1, invertLeftY: 2, invertRightX: 4, invertRightY: 8,
+  swapSticks: 0x10, swapTriggers: 0x80, swapLeftStickDpad: 0x100, fourWayDpad: 0x2000,
+} as const;
+export type UltimateBtFeature = keyof typeof ULTIMATE_BT_FEATURE_BITS;
+export interface UltimateBtMacroStep { timingIndex: number; keyMask: number; digitalJoy: number }
+export interface UltimateBtMacro { trigger: number; steps: UltimateBtMacroStep[] }
+function decodeName(bytes: Uint8Array): string | null {
+  if (bytes.every(b => b === 0xff)) return null;
+  const end = bytes.indexOf(0);
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end < 0 ? bytes.length : end)); }
+  catch { return null; }
+}
+function decodeMacros(data: Uint8Array, offset: number) {
+  const v = view(data);
+  return Array.from({ length: 4 }, (_, i) => {
+    const o = offset + 8 + 96 * i, count = data[o + 94];
+    return { trigger: v.getUint32(o, true), stepCount: count, valid: count <= 18,
+      steps: Array.from({ length: Math.min(count, 18) }, (_, n) => ({
+        timingIndex: v.getUint16(o + 4 + 2 * n, true),
+        keyMask: v.getUint16(o + 40 + 2 * n, true),
+        digitalJoy: data[o + 76 + n],
+      })) };
+  });
+}
 export function parseUltimateBtConfiguration(data: Uint8Array) {
   if (data.length !== ULTIMATE_BT_CONFIG_SIZE && data.length !== ULTIMATE_BT_EXTENDED_SIZE) throw new RangeError("Invalid configuration size");
   const header = parseUltimateBtConfigHeader(data), v = view(data);
@@ -37,7 +64,8 @@ export function parseUltimateBtConfiguration(data: Uint8Array) {
       sticks: { left: range(s + 4), right: range(s + 6) },
       triggers: { left: range(t + 4), right: range(t + 6) },
       mappings: Array.from({ length: 20 }, (_, j) => v.getUint32(m + 4 + 4 * j, true)),
-      macroCount: data[a + 4], rawName: Uint8Array.from(data.subarray(20 + 32 * i, 52 + 32 * i)), rawMacros: Uint8Array.from(data.subarray(a, a + 392)) };
+      macroCount: data[a + 4], name: decodeName(data.subarray(20 + 32 * i, 52 + 32 * i)),
+      macros: decodeMacros(data, a), rawName: Uint8Array.from(data.subarray(20 + 32 * i, 52 + 32 * i)), rawMacros: Uint8Array.from(data.subarray(a, a + 392)) };
   });
   return { ...header, profiles, raw: Uint8Array.from(data), extended: Uint8Array.from(data.subarray(ULTIMATE_BT_CONFIG_SIZE)) };
 }
@@ -76,6 +104,15 @@ export interface UltimateBtProfileEdit {
   sticks?: Partial<Record<"left" | "right", UltimateBtRawRange>>;
   /** Native firmware units (0..255), not percentages. */
   triggers?: Partial<Record<"left" | "right", UltimateBtRawRange>>;
+  /** Experimental; unknown feature bits are retained. */
+  features?: Partial<Record<UltimateBtFeature, boolean>>;
+  /** Experimental UTF-8 name; at most 31 bytes, no embedded NUL. */
+  name?: string;
+  /** Copy known editable standard sections from another initialized slot.
+   * Does not copy the slot flag, name, macro data, or opaque extension. */
+  copyFrom?: number;
+  /** Experimental digital-only macro records. Raw timing indices, not milliseconds. */
+  macros?: Partial<Record<0 | 1 | 2 | 3, UltimateBtMacro | null>>;
 }
 function assertKeys(value: object, allowed: readonly string[]): void {
   if (Object.keys(value).some(key => !allowed.includes(key))) throw new RangeError("Unknown profile edit field");
@@ -89,15 +126,85 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
   const config = parseUltimateBtConfiguration(data), v = view(config.raw);
   if (config.gamepadMode !== 3) throw new RangeError("Only Windows-mode profiles are supported");
   for (const edit of edits) {
-    assertKeys(edit, ["profile", "mappings", "vibration", "sticks", "triggers"]);
+    assertKeys(edit, ["profile", "mappings", "vibration", "sticks", "triggers", "features", "name", "copyFrom", "macros"]);
     const i = edit.profile;
     if (!Number.isInteger(i) || i < 0 || i > 2 || config.profiles[i].state !== "enabled") {
       throw new RangeError("Profile is not enabled");
     }
     const flags = config.profiles[i].sectionFlags;
-    const requireSection = (section: "mapping" | "vibration" | "sticks" | "triggers") => {
+    const requireSection = (section: "mapping" | "vibration" | "sticks" | "triggers" | "features" | "macros") => {
       if (flags[section] !== ULTIMATE_BT_PROFILE_ENABLED) throw new RangeError("Profile section is not initialized");
     };
+    if (edit.copyFrom !== undefined) {
+      const source = edit.copyFrom;
+      if (!Number.isInteger(source) || source < 0 || source > 2 || source === i ||
+          config.profiles[source].state !== "enabled") throw new RangeError("Invalid source profile");
+      // Copy only documented values, preserving the destination section flags.
+      for (const [section, base, stride] of [
+        ["vibration", 116, 12], ["sticks", 152, 8], ["triggers", 176, 8], ["mapping", 224, 84],
+      ] as const) {
+        requireSection(section);
+        if (config.profiles[source].sectionFlags[section] !== ULTIMATE_BT_PROFILE_ENABLED)
+          throw new RangeError("Source section is not initialized");
+        config.raw.set(config.raw.slice(base + stride * source + 4, base + stride * (source + 1)), base + stride * i + 4);
+      }
+    }
+    if (edit.name !== undefined) {
+      if (typeof edit.name !== "string" || edit.name.includes("\0")) throw new RangeError("Invalid profile name");
+      const bytes = new TextEncoder().encode(edit.name);
+      if (bytes.length > 31) throw new RangeError("Profile name exceeds 31 UTF-8 bytes");
+      const offset = 20 + 32 * i;
+      config.raw.fill(0, offset, offset + 32); config.raw.set(bytes, offset);
+    }
+    if (edit.features !== undefined) {
+      requireSection("features"); assertKeys(edit.features, Object.keys(ULTIMATE_BT_FEATURE_BITS));
+      const offset = 204 + 8 * i;
+      let bits = v.getUint32(offset, true);
+      for (const [key, enabled] of Object.entries(edit.features)) {
+        if (typeof enabled !== "boolean") throw new RangeError("Invalid feature value");
+        const bit = ULTIMATE_BT_FEATURE_BITS[key as UltimateBtFeature];
+        bits = enabled ? bits | bit : bits & ~bit;
+      }
+      v.setUint32(offset, bits >>> 0, true);
+    }
+    if (edit.macros !== undefined) {
+      requireSection("macros"); assertKeys(edit.macros, ["0", "1", "2", "3"]);
+      const a = 476 + 392 * i;
+      const records = decodeMacros(config.raw, a);
+      // Do not change unfamiliar layouts or analog macros.
+      const count = records.filter(r => r.trigger !== 0).length;
+      if (config.raw[a + 4] !== count || records.some(r => !r.valid || (r.trigger === 0 && r.stepCount !== 0)))
+        throw new RangeError("Unrecognized macro layout");
+      const digitalKeys = Object.values(ULTIMATE_BT_BASIC_OUTPUT_CODES).filter(n => n > 0 && n <= 0xffff);
+      const triggers = [...digitalKeys, 0x02000000, 0x04000000];
+      for (const [slot, macro] of Object.entries(edit.macros)) {
+        const index = Number(slot), old = records[index], o = a + 8 + index * 96;
+        if (old.steps.some(s => s.digitalJoy !== 0 || (s.keyMask !== 0 && !digitalKeys.includes(s.keyMask as typeof digitalKeys[number]))) ||
+            (old.trigger !== 0 && !triggers.includes(old.trigger))) throw new RangeError("Cannot replace unfamiliar or analog macro");
+        if (macro === null) {
+          v.setUint32(o, 0, true); config.raw[o + 94] = 0;
+          continue;
+        }
+        assertKeys(macro, ["trigger", "steps"]);
+        if (!triggers.includes(macro.trigger) || !Array.isArray(macro.steps) || macro.steps.length < 1 || macro.steps.length > 18)
+          throw new RangeError("Invalid digital macro");
+        v.setUint32(o, macro.trigger, true);
+        macro.steps.forEach((s, n) => {
+          assertKeys(s, ["timingIndex", "keyMask", "digitalJoy"]);
+          if (!Number.isInteger(s.timingIndex) || s.timingIndex < 0 || s.timingIndex > 0xffff ||
+              (s.keyMask !== 0 && !digitalKeys.includes(s.keyMask as typeof digitalKeys[number])) || s.digitalJoy !== 0)
+            throw new RangeError("Unsupported digital macro step");
+          v.setUint16(o + 4 + 2 * n, s.timingIndex, true);
+          v.setUint16(o + 40 + 2 * n, s.keyMask, true);
+          config.raw[o + 76 + n] = 0;
+        });
+        config.raw[o + 94] = macro.steps.length;
+        // Inactive step storage and padding are deliberately preserved.
+      }
+      const after = decodeMacros(config.raw, a).filter(r => r.trigger !== 0);
+      if (new Set(after.map(r => r.trigger)).size !== after.length) throw new RangeError("Duplicate macro triggers");
+      config.raw[a + 4] = after.length;
+    }
     if (edit.mappings !== undefined) {
       requireSection("mapping");
       assertKeys(edit.mappings, ULTIMATE_BT_PHYSICAL_BUTTONS);

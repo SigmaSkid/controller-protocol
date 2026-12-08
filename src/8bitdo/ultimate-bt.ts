@@ -124,5 +124,8 @@ export function parseUltimateBtDiagnostics(response: UltimateBtResponse, kind: U
     leftStick: { x: d[4], y: d[5] }, rightStick: { x: d[6], y: d[7] },
     rightTrigger: d[8], leftTrigger: d[9],
     ...(kind === "wired" && d[10] <= 100 ? { reportedBatteryPercent: d[10] } : {}),
+    // Byte 23 was 100 in receiver captures. Its semantics have not been
+    // established across charge levels; never report it as verified battery.
+    ...(kind === "receiver" && d[23] <= 100 ? { receiverBatteryCandidatePercent: d[23] } : {}),
     extra: d.slice(10), crcValid: response.crcValid };
 }

@@ -6,7 +6,7 @@ import {
   buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
   buildUltimateBtWriteRequest, buildUltimateBtCommitRequest, editUltimateBtProfiles,
   parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
-  ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED,
+  ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED, ULTIMATE_BT_FEATURE_BITS,
   UltimateBtSession, type UltimateBtHidTransport,
 } from "./index.js";
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
@@ -298,4 +298,53 @@ test("a failed staging operation prevents further writes in the same session", a
   const count = mock.commands.length;
   await assert.rejects(session.writeProfileEdits(original.raw, edits), /state uncertain/);
   assert.equal(mock.commands.length, count);
+});
+
+
+test("experimental name and features change only documented fields", () => {
+  const data = syntheticRecord(), v = new DataView(data.buffer);
+  v.setUint32(200, ULTIMATE_BT_PROFILE_ENABLED, true);
+  v.setUint32(204, 0x80001000, true);
+  const updated = editUltimateBtProfiles(data, [{ profile: 0, name: "Test", features: { invertLeftX: true, swapTriggers: true } }]);
+  const parsed = parseUltimateBtConfiguration(updated);
+  assert.equal(parsed.profiles[0].name, "Test");
+  assert.equal(parsed.profiles[0].featureBits, 0x80001081);
+  for (let i=0;i<data.length;i++) if (!(i>=20&&i<52)&&!(i>=204&&i<208)) assert.equal(updated[i],data[i]);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,name:"é".repeat(16)}]),RangeError);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,features:{unknown:true} as never}]),RangeError);
+  assert.equal(ULTIMATE_BT_FEATURE_BITS.fourWayDpad,0x2000);
+});
+test("experimental digital macro encoding preserves inactive steps and padding",()=>{
+  const data=syntheticRecord(),v=new DataView(data.buffer);
+  v.setUint32(476,ULTIMATE_BT_PROFILE_ENABLED,true);data[579]=0xa5;
+  const updated=editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:0x2000,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:0},{timingIndex:70,keyMask:0,digitalJoy:0}]}}}]);
+  const p=parseUltimateBtConfiguration(updated).profiles[0];
+  assert.equal(p.macroCount,1);assert.deepEqual(p.macros[0],{trigger:0x2000,stepCount:2,valid:true,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:0},{timingIndex:70,keyMask:0,digitalJoy:0}]});
+  assert.equal(updated[579],0xa5);
+  const removed=editUltimateBtProfiles(updated,[{profile:0,macros:{0:null}}]);
+  assert.equal(parseUltimateBtConfiguration(removed).profiles[0].macroCount,0);
+  assert.equal(new DataView(removed.buffer).getUint16(488,true),50);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:1}]}}}]),RangeError);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[]}}}]),RangeError);
+});
+test("copy initialized profile ordinary sections only",()=>{
+  const data=syntheticRecord(),v=new DataView(data.buffer);
+  v.setUint32(4,ULTIMATE_BT_PROFILE_ENABLED,true);
+  for(const offset of [116,128,152,160,176,184])v.setUint32(offset,ULTIMATE_BT_PROFILE_ENABLED,true);
+  v.setFloat32(132,0.6,true);data[164]=5;data[165]=128;data[188]=20;data[189]=230;
+  v.setUint32(312+72,0x8000,true); // source mapping bytes, not a profile flag
+  const updated=editUltimateBtProfiles(data,[{profile:0,copyFrom:1}]);
+  assert.deepEqual(updated.slice(120,128),data.slice(132,140));
+  assert.deepEqual(updated.slice(156,160),data.slice(164,168));
+  assert.deepEqual(updated.slice(180,184),data.slice(188,192));
+  assert.deepEqual(updated.slice(228,308),data.slice(312,392));
+  assert.deepEqual(updated.slice(476),data.slice(476));
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,copyFrom:2}]),RangeError);
+});
+test("receiver battery candidate is separate from verified telemetry",()=>{
+  const bytes=new Uint8Array(24);bytes[23]=65;
+  const r=parseUltimateBtDiagnostics(parseUltimateBtResponse(reply(3,24,0,bytes))!,"receiver");
+  assert.equal(r.receiverBatteryCandidatePercent,65);assert.equal(r.reportedBatteryPercent,undefined);
+  bytes[23]=255;
+  assert.equal(parseUltimateBtDiagnostics(parseUltimateBtResponse(reply(3,24,0,bytes))!,"receiver").receiverBatteryCandidatePercent,undefined);
 });

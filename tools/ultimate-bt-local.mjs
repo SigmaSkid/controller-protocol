@@ -1,7 +1,7 @@
 import {
   identifyUltimateBtDevice, ULTIMATE_BT_VENDOR_ID, ULTIMATE_BT_CONFIG_PID,
   ULTIMATE_BT_RUMBLE_KNOCK, ULTIMATE_BT_PROFILE_ENABLED,
-  ULTIMATE_BT_PHYSICAL_BUTTONS, ULTIMATE_BT_BASIC_OUTPUT_CODES,
+  ULTIMATE_BT_PHYSICAL_BUTTONS, ULTIMATE_BT_BASIC_OUTPUT_CODES, ULTIMATE_BT_FEATURE_BITS,
   editUltimateBtProfiles, UltimateBtSession, buildUltimateBtExitRequest,
 } from '../dist/8bitdo/index.js';
 import { makeTransport } from './ultimate-bt-browser-transport.mjs';
@@ -231,14 +231,96 @@ function render(){
       r.append(label('Start',inputs[0]),label('End',inputs[1]));const h=document.createElement('h3');h.textContent=side+' '+(section==='sticks'?'stick':'trigger');t.append(h,r);return t;
     }));
   }
-  $('advanced').textContent='Preserved: feature flags '+hex(p.featureBits)+', '+p.macroCount+' macro entries, profile names and unknown data.';
+  const features = {invertLeftX:'Invert left stick X',invertLeftY:'Invert left stick Y',invertRightX:'Invert right stick X',invertRightY:'Invert right stick Y',swapSticks:'Swap sticks',swapTriggers:'Swap triggers',swapLeftStickDpad:'Swap left stick / D-pad',fourWayDpad:'Four-way D-pad'};
+  $('features').replaceChildren(...Object.entries(ULTIMATE_BT_FEATURE_BITS).map(([key,bit])=>{
+    const t=tile(),i=document.createElement('input');i.type='checkbox';
+    const original=!!(p.featureBits&bit);i.checked=valueOf('features',key,original);i.disabled=!available('features');
+    i.onchange=()=>stage('features',key,i.checked,original);t.append(label(features[key],i));return t;
+  }));
+  const name=$('profileName'),originalName=p.name??'';
+  name.value=valueOf('name','value',originalName);name.disabled=!writable()||p.state!=='enabled';
+  name.onchange=()=>{
+    if(new TextEncoder().encode(name.value).length>31){status('Name exceeds 31 UTF-8 bytes.','error');render();return;}
+    stage('name','value',name.value,originalName);
+  };
+  const src=$('copySource');
+  src.replaceChildren(...snapshot.profiles.flatMap((s,i)=>i!==selected&&s.state==='enabled'?[new Option('Profile '+(i+1),String(i))]:[]));
+  const canCopy=writable()&&p.state==='enabled'&&src.options.length>0;
+  src.disabled=$('copyProfile').disabled=!canCopy;
+  $('copyProfile').onclick=()=>{
+    if(!canCopy)return;
+    const source=snapshot.profiles[Number(src.value)];
+    // Stage individual fields so the UI accurately previews the copy. Skip
+    // unrecognized mapping outputs and noncanonical intensity values.
+    for(const [i,button] of ULTIMATE_BT_PHYSICAL_BUTTONS.entries()){
+      const old=outputs.find(([,n])=>n===p.mappings[i])?.[0]??'';
+      const next=outputs.find(([,n])=>n===source.mappings[i])?.[0];
+      if(next!==undefined&&available('mapping')&&source.sectionFlags.mapping===ULTIMATE_BT_PROFILE_ENABLED)stage('mappings',button,next,old);
+    }
+    for(const side of ['left','right']){
+      const n=Math.round(source.vibration[side]*5),old=Math.round(p.vibration[side]*5);
+      if(available('vibration')&&source.sectionFlags.vibration===ULTIMATE_BT_PROFILE_ENABLED&&n>=0&&n<=5&&Math.abs(source.vibration[side]-n/5)<1e-5)
+        stage('vibration',side,n,Math.abs(p.vibration[side]-old/5)<1e-5?old:'');
+      for(const [section,max] of [['sticks',128],['triggers',255]]){
+        const range=source[section][side];
+        if(available(section)&&source.sectionFlags[section]===ULTIMATE_BT_PROFILE_ENABLED&&range.start<range.end&&range.end<=max)
+          stage(section,side,range,p[section][side]);
+      }
+    }
+    render();status('Ordinary supported settings staged from selected profile. Names, macros and feature flags unchanged.');
+  };
+  renderMacros(p,available('macros'));
+  $('advanced').textContent='Unknown feature bits, unsupported macro fields, section flags and extended configuration bytes are preserved.';
   setBusyControls();
+}
+const digitalOutputs=outputs.filter(([,n])=>n<=0xffff);
+const macroTriggers=[...digitalOutputs.filter(([,n])=>n!==0),['P1 raw trigger',0x02000000],['P2 raw trigger',0x04000000]];
+const namedOutput=name=>outputNames[name]??name;
+function macroSelect(values,value){
+  const s=document.createElement('select');
+  for(const [name,n] of values)s.add(new Option(namedOutput(name),String(n)));
+  s.value=String(value);return s;
+}
+function renderMacros(p,enabled){
+  const layoutOK=p.macroCount===p.macros.filter(m=>m.trigger!==0).length&&p.macros.every(m=>m.valid&&(m.trigger!==0||m.stepCount===0));
+  $('macros').replaceChildren(...p.macros.map((m,index)=>{
+    const t=tile();t.classList.add('stack');
+    const title=document.createElement('h3');title.textContent='Macro '+(index+1);t.append(title);
+    const original=m.trigger?{trigger:m.trigger,steps:m.steps}:null;
+    const key=draftKey('macros',String(index));
+    const current=drafts.has(key)?drafts.get(key).value:original;
+    const safe=enabled&&layoutOK&&(!original||macroTriggers.some(([,n])=>n===m.trigger)&&m.steps.every(s=>s.digitalJoy===0&&digitalOutputs.some(([,n])=>n===s.keyMask)));
+    if(!safe){const desc=document.createElement('p');desc.textContent='Read-only · trigger '+hex(m.trigger)+' · '+m.stepCount+' steps';t.append(desc);return t;}
+    const change=value=>{stage('macros',String(index),value,original);render();};
+    if(!current){
+      const b=document.createElement('button');b.textContent='Add digital macro';b.onclick=()=>change({trigger:0x2000,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:0}]});t.append(b);return t;
+    }
+    const clone=()=>({trigger:current.trigger,steps:current.steps.map(s=>({...s}))});
+    const trig=macroSelect(macroTriggers,current.trigger);
+    trig.onchange=()=>{const v=clone();v.trigger=Number(trig.value);change(v);};
+    t.append(label('Trigger (raw code)',trig));
+    current.steps.forEach((step,i)=>{
+      const row=document.createElement('div');row.className='range';
+      const s=macroSelect(digitalOutputs,step.keyMask);
+      s.onchange=()=>{const v=clone();v.steps[i].keyMask=Number(s.value);change(v);};
+      const n=document.createElement('input');n.type='number';n.min='0';n.max='65535';n.step='1';n.value=String(step.timingIndex);
+      n.onchange=()=>{if(!Number.isInteger(n.valueAsNumber)||n.valueAsNumber<0||n.valueAsNumber>65535){status('Invalid timing index.','error');render();return;}const v=clone();v.steps[i].timingIndex=n.valueAsNumber;change(v);};
+      const del=document.createElement('button');del.textContent='Remove';del.disabled=current.steps.length===1;
+      del.onclick=()=>{const v=clone();v.steps.splice(i,1);change(v);};
+      row.append(label('Step '+(i+1),s),label('Timing index',n),del);t.append(row);
+    });
+    const row=document.createElement('div');row.className='actions';
+    const add=document.createElement('button');add.textContent='Add step';add.disabled=current.steps.length>=18;
+    add.onclick=()=>{const v=clone();v.steps.push({timingIndex:50,keyMask:0,digitalJoy:0});change(v);};
+    const del=document.createElement('button');del.textContent='Remove macro';del.onclick=()=>change(null);
+    row.append(add,del);t.append(row);return t;
+  }));
 }
 function edits(){
   const byProfile=new Map();
   for(const d of drafts.values()){
     const e=byProfile.get(d.profile)??{profile:d.profile};
-    (e[d.section]??={})[d.field]=d.value;byProfile.set(d.profile,e);
+    if(d.section==='name')e.name=d.value;else (e[d.section]??={})[d.field]=d.value;byProfile.set(d.profile,e);
   }
   return [...byProfile.values()];
 }
@@ -254,6 +336,7 @@ async function apply(){
   const original=snapshot,current=session,changes=edits();
   const expected=editUltimateBtProfiles(original.raw,changes);
   if(eq(original.raw,expected)){drafts.clear();render();return;}
+  if(changes.some(e=>e.macros||e.features||e.name!==undefined)&&!confirm('Experimental fields are included. Their stored representation is based on independent protocol research, not hardware validation. Continue?'))return;
   if(!confirm('Confirm that the original backup was saved. Commit '+drafts.size+' change(s) to the controller? Keep this tab open and the controller connected.'))return;
   status('Writing and verifying configuration…');record('write_start',{changes});
   try{
@@ -271,6 +354,8 @@ function drawSample(d){
   }
   for(const [id,value] of [['lt',d.leftTrigger],['rt',d.rightTrigger]]){$(id).value=value;$(id+'Val').textContent=value;}
   $('buttons').textContent='Buttons: '+hex(d.buttonMask)+' · P1 '+(d.p1?'on':'off')+' · P2 '+(d.p2?'on':'off');
+  $('battery').textContent=d.reportedBatteryPercent!==undefined?'Reported battery: '+d.reportedBatteryPercent+'% (unverified)':
+    d.receiverBatteryCandidatePercent!==undefined?'Receiver battery candidate: '+d.receiverBatteryCandidatePercent+'% (unverified)':'Battery: unavailable';
 }
 async function stopTest(){testing=false;await testTask;}
 function toggleTest(){
