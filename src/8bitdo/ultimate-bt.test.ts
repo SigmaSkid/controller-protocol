@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   buildUltimateBtReadRequest, buildUltimateBtReportStateRequest, buildUltimateBtDiagnosticRequest,
   buildUltimateBtExitRequest, identifyUltimateBtDevice, parseUltimateBtResponse, parseUltimateBtDiagnostics,
+  buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
   parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
   ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED,
   UltimateBtSession, type UltimateBtHidTransport,
@@ -111,4 +112,48 @@ test("mapping edits never mutate a Node Buffer input", () => {
   const edited = editUltimateBtMapping(data, 0, "P1", 0x2000);
   assert.deepEqual(data, original);
   assert.equal(parseUltimateBtConfiguration(edited).profiles[0].mappings[18], 0x2000);
+});
+
+test("receiver mode selection reproduces the captured request and accepts only matching status frames", () => {
+  const req = new Uint8Array(64); req.set(hex("811104140003000000ffff"));
+  assert.deepEqual(buildUltimateBtReceiverWindowsModeRequest(), req);
+  const status = new Uint8Array(64); status.set(hex("020405001400"));
+  assert.equal(parseUltimateBtReceiverModeStatus(status), 5);
+  status[2] = 4;
+  assert.equal(parseUltimateBtReceiverModeStatus(status), 4);
+  status[4] = 7;
+  assert.equal(parseUltimateBtReceiverModeStatus(status), undefined);
+});
+test("experimental receiver initialization selects Windows mode only after an erased full read", async () => {
+  const data = syntheticRecord();
+  const erased = new Uint8Array(1652).fill(255);
+  let selected = false, chunksBefore = 0, chunksAfter = 0;
+  const io: UltimateBtHidTransport = {
+    async exchange(request, accepts) {
+      const v = new DataView(request.buffer, request.byteOffset, request.byteLength);
+      const cmd = v.getUint16(3, true), total = v.getUint32(11, true);
+      const offset = v.getUint32(15, true), length = v.getUint16(7, true);
+      let r: Uint8Array;
+      if (cmd === 0x14) {
+        assert.equal(chunksBefore, 37);
+        assert.deepEqual(request, buildUltimateBtReceiverWindowsModeRequest());
+        selected = true; r = new Uint8Array(64); r.set(hex("020405001400"));
+      } else {
+        assert.ok(cmd === 2 || cmd === 7);
+        if (cmd === 2) { if (selected) chunksAfter++; else chunksBefore++; }
+        r = reply(cmd, total, offset, cmd === 2 ?
+          (selected ? data : erased).slice(offset, offset + length) : new Uint8Array());
+      }
+      assert.equal(accepts(r), true); return r;
+    },
+    async send() {},
+  };
+  const result = await new UltimateBtSession(io, "receiver").readConfiguration({ receiverWindowsInit: true });
+  assert.equal(selected, true); assert.equal(chunksAfter, 74);
+  assert.deepEqual(result.raw, data);
+});
+test("experimental receiver initialization does not select mode for an initialized record", async () => {
+  const data = syntheticRecord(), mock = fakeTransport(data, true);
+  assert.deepEqual((await new UltimateBtSession(mock.io, "receiver").readConfiguration({ receiverWindowsInit: true })).raw, data);
+  assert.ok(mock.commands.every(c => c === 2 || c === 7));
 });

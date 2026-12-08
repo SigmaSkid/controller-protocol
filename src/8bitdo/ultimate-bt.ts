@@ -46,6 +46,21 @@ function fixed(prefix: readonly number[]): Uint8Array {
 export function buildUltimateBtVersionRequest(): Uint8Array { return fixed([0x81, 5, 0, 0x21, 1]); }
 export function buildUltimateBtExitRequest(): Uint8Array { return fixed([0x81, 5, 0, 0x51, 2]); }
 
+/** Captured Windows configuration-mode selection (0x14, sub 3).
+ * Experimental on the receiver; this may reload the working profile state.
+ * CRC field is FFFF for the empty payload, exactly as observed. */
+export function buildUltimateBtReceiverWindowsModeRequest(): Uint8Array {
+  return build(0x14, 3, new Uint8Array(), 0, 0, true);
+}
+
+/** Both status types are possible; 0x05 is not proof of success. */
+export function parseUltimateBtReceiverModeStatus(report: Uint8Array): 4 | 5 | undefined {
+  if (report.length !== 64 || report[0] !== 2 || report[1] !== 4 ||
+      (report[2] !== 4 && report[2] !== 5) || report[3] !== 0 ||
+      view(report).getUint16(4, true) !== 0x14 || view(report).getUint16(6, true) !== 0) return undefined;
+  return report[2];
+}
+
 function build(command: number, sub: number, data: Uint8Array, total: number, offset: number, crc: boolean): Uint8Array {
   const out = fixed([0x81, 17 + data.length, 4]), v = view(out);
   v.setUint16(3, command, true); v.setUint16(5, sub, true);

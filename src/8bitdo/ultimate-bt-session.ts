@@ -1,5 +1,6 @@
 import { buildUltimateBtDiagnosticRequest, buildUltimateBtExitRequest, buildUltimateBtReadRequest,
   buildUltimateBtReportStateRequest, buildUltimateBtVersionRequest, parseUltimateBtDiagnostics,
+  buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
   parseUltimateBtResponse, parseUltimateBtVersion, ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_EXTENDED_SIZE,
   ULTIMATE_BT_CHUNK_SIZE, type UltimateBtResponse, type UltimateBtTransportKind } from "./ultimate-bt.js";
 import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration } from "./ultimate-bt-config.js";
@@ -64,9 +65,12 @@ export class UltimateBtSession {
     }
     return data;
   }
-  readConfiguration(options: { extended?: boolean } = {}) {
+  /** Opt-in mode selection reproduces the Windows capture when the receiver
+   * initially supplies an erased record. Does not send write or commit commands. */
+  readConfiguration(options: { extended?: boolean; receiverWindowsInit?: boolean } = {}) {
     return this.serial(async () => {
       if (options.extended && this.kind !== "wired") throw new Error("Extended receiver reads unsupported");
+      if (options.receiverWindowsInit && this.kind !== "receiver") throw new Error("Receiver initialization is receiver-only");
       await this.ensureOpen();
       const size = options.extended ? ULTIMATE_BT_EXTENDED_SIZE : ULTIMATE_BT_CONFIG_SIZE;
       if (this.kind === "wired") {
@@ -75,7 +79,37 @@ export class UltimateBtSession {
       }
       if (this.reportsEnabled !== true) await this.state(true);
       // Receiver CRC is unreliable. Require initialized header and two matching snapshots.
-      // Delayed recovery is still experimental on Linux.
+      if (options.receiverWindowsInit) {
+        // Match the official software: read a full record first, then select
+        // Windows mode only if the initial header is not initialized.
+        await pause(40);
+        let first = await this.readBytes(size, performance.now() + 10000);
+        let modeSelected = false;
+        try {
+          parseUltimateBtConfigHeader(first);
+        } catch (error) {
+          // Limit the experimental command to the specific erased header
+          // seen on receiver 1.04, rather than other malformed responses.
+          if (!first.subarray(0, 12).every(byte => byte === 0xff)) throw error;
+          await pause(5300);
+          const request = buildUltimateBtReceiverWindowsModeRequest();
+          const accepts = (raw: Uint8Array) => parseUltimateBtReceiverModeStatus(raw) !== undefined;
+          const status = await this.io.exchange(request, accepts, 1500);
+          if (!accepts(status)) throw new Error("Unexpected receiver mode selection response");
+          // Capture: status 05, then report-state 1 after ~189 ms.
+          await pause(190);
+          await this.state(true);
+          await pause(35);
+          first = await this.readBytes(size, performance.now() + 10000);
+          modeSelected = true;
+        }
+        const config = parseUltimateBtConfiguration(first);
+        if (modeSelected && config.gamepadMode !== 3) throw new Error("Receiver returned a non-Windows configuration");
+        const second = await this.readBytes(size, performance.now() + 10000);
+        if (!equal(first, second)) throw new Error("Receiver snapshots disagree after initialization");
+        return config;
+      }
+      // Delay-only fallback is not sufficient on the tested receiver 1.04.
       const deadline = performance.now() + 20000; let lastError: unknown;
       do {
         try {
@@ -105,7 +139,7 @@ export class UltimateBtSession {
     return this.serial(async () => {
       if (this.exited) return;
       try { await this.state(true); }
-      finally { await this.io.send(buildUltimateBtExitRequest()); this.exited = true; this.opened = false; }
+      finally { await pause(10); await this.io.send(buildUltimateBtExitRequest()); this.exited = true; this.opened = false; }
     });
   }
 }

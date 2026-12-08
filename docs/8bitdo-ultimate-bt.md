@@ -6,12 +6,17 @@ Bluetooth/2.4 GHz switch. Not Ultimate 2, the Xbox-layout Ultimate 2.4G or BLE.
 ## Evidence and scope
 
 - Wired controller firmware 1.11: mode switching, version query, 1652/1940-byte
-  reads and 12-byte diagnostic responses verified on Linux.
+  reads and 12-byte diagnostic responses verified on Linux, including the
+  TypeScript validator: 1940 bytes, all three profiles, 246 diagnostic samples.
 - Receiver firmware 1.04: mode switching verified on Linux; successful
   1652-byte reads and 24-byte diagnostic replies captured in Ultimate Software
   V1 on Windows. The receiver can initially return erased data and its response
-  CRC is unreliable. Delayed retries still need Linux hardware validation.
-  Unknown command 0x14 is not sent.
+  CRC is unreliable. Linux testing returned 25 identical erased headers in
+  20 seconds. Opt-in Windows-mode initialization (0x14 sub 3, empty payload
+  CRC FFFF) reproduces the Windows trace; Linux validation is pending.
+  Controller firmware dispatch at 0x0101f02c selects mode and reloads profile
+  data; receiver status 05 is not a success guarantee. Accept only stable
+  initialized mode-3 readback after the command.
 - Both transports re-enumerate from 2dc8:3106 to 2dc8:6007. Receiver idle 3109
   is not a controller configuration endpoint. Product strings and provenance
   matter because PIDs are shared; do not identify a device by PID alone.
@@ -50,8 +55,11 @@ names. Stick and trigger ranges are raw firmware units, not percentages.
 Build the package, enter PID 6007 via the separately validated native force
 feedback switch, then run `node tools/validate-ultimate-bt.mjs --out /tmp/ultimate-bt --seconds 10`.
 The validator requires access to the matching hidraw and input nodes. It only
-sends version, read, report-state, diagnostics and exit commands. Default
-behavior exits to XInput (verify enumeration); `--stay` leaves config mode
+sends version, read, report-state, diagnostics and exit commands by default.
+Opt-in `--receiver-windows-init` additionally sends the captured mode selector
+only after detecting the erased receiver record; it may reload working profile
+state. No write or commit commands are sent. Default behavior exits and waits
+up to six seconds for same-port XInput re-enumeration; `--stay` leaves config mode
 active for further tests. `--extended` is wired-only. Capture folders contain
 real device configuration and raw HID replies, so keep them outside the repo.
 

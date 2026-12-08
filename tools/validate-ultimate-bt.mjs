@@ -12,9 +12,10 @@ import {
 const { values } = parseArgs({ options: {
   out: { type: 'string' }, seconds: { type: 'string', default: '0' },
   extended: { type: 'boolean' }, stay: { type: 'boolean' }, help: { type: 'boolean' },
+  'receiver-windows-init': { type: 'boolean' },
 } });
 if (values.help) {
-  console.log('Usage: node tools/validate-ultimate-bt.mjs --out DIR [--seconds 0..30] [--extended] [--stay]');
+  console.log('Usage: node tools/validate-ultimate-bt.mjs --out DIR [--seconds 0..30] [--extended] [--stay] [--receiver-windows-init]');
   process.exit(0);
 }
 const seconds = Number(values.seconds);
@@ -47,6 +48,7 @@ function discover() {
 }
 const device = discover();
 if (values.extended && device.kind !== 'wired') throw new Error('Extended reads are wired-only');
+if (values['receiver-windows-init'] && device.kind !== 'receiver') throw new Error('Receiver initialization is receiver-only');
 fs.mkdirSync(values.out, { mode: 0o700 }); // no overwriting previous captures
 const log = fs.openSync(path.join(values.out, 'packets.jsonl'), 'wx', 0o600);
 function event(kind, details = {}) { fs.writeSync(log, JSON.stringify({ t: performance.now(), event: kind, ...details }) + '\n'); }
@@ -100,7 +102,8 @@ try {
   session = new UltimateBtSession(io, device.kind);
   console.log('Device:', device.product, device.kind, device.node);
   console.log('Firmware:', await session.identify());
-  const config = await session.readConfiguration({ extended: values.extended });
+  if (values['receiver-windows-init']) console.log('Experimental Windows-mode receiver recovery enabled; may reload working profile.');
+  const config = await session.readConfiguration({ extended: values.extended, receiverWindowsInit: values['receiver-windows-init'] });
   fs.writeFileSync(path.join(values.out, 'configuration.bin'), config.raw, { mode: 0o600 });
   console.log('Read', config.raw.length, 'bytes; active profile:', config.activeProfile);
   for (const [i, p] of config.profiles.entries()) {
@@ -122,7 +125,22 @@ try {
 } catch (e) { failed = true; console.error(e); event('error', { error: String(e) }); }
 finally {
   if (session && !values.stay) {
-    try { await session.exit(); console.log('Exit sent; verify XInput re-enumeration with lsusb.'); }
+    try {
+      await session.exit();
+      const until = performance.now() + 6000;
+      let restored = false;
+      while (performance.now() < until) {
+        try {
+          const id = identifyUltimateBtDevice(parseInt(read(path.join(device.usb, 'idVendor')), 16),
+            parseInt(read(path.join(device.usb, 'idProduct')), 16), read(path.join(device.usb, 'product')));
+          if (id?.mode === 'gamepad' && id.transport === device.kind) { restored = true; break; }
+        } catch (e) { if (!['ENOENT', 'ENODEV', 'EIO'].includes(e.code)) throw e; }
+        await sleep(100);
+      }
+      event('exit_result', { restored, port: path.basename(device.usb) });
+      if (restored) console.log('XInput restored (3106) on the same USB port.');
+      else { failed = true; console.error('Exit sent but XInput not observed within 6 seconds; replug if needed.'); }
+    }
     catch (e) { failed = true; console.error('Exit not confirmed; replug if needed:', e); event('exit_error', { error: String(e) }); }
   }
   if (hidFd !== undefined) fs.closeSync(hidFd);
