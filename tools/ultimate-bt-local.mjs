@@ -140,6 +140,11 @@ async function beginConnect(){
   if(!pad)throw Error('Choose a supported controller.');
   // The configuration HID picker cannot reliably correlate two same-model pads.
   if(candidates.length>1)throw Error('For this local test, disconnect other supported Ultimate Bluetooth controllers first.');
+  // Ask before the first rumble command, not after re-enumeration.
+  if(!confirm('Enter configuration mode?\n\nYour controller will be unavailable for normal gamepad use until you exit configuration mode.\n\nUse “Disconnect & return to gamepad” before closing or reloading this page. Leaving without disconnecting may leave your controller stuck in configuration mode. If recovery fails, power-cycle or unplug and reconnect the controller or receiver.')) {
+    status('Connection cancelled. Controller remains in normal gamepad mode.');
+    return;
+  }
   wantedKind=padKind(pad);
   status('Switching to configuration mode…');
   await knock(pad);
