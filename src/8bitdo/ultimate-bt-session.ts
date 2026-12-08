@@ -1,0 +1,111 @@
+import { buildUltimateBtDiagnosticRequest, buildUltimateBtExitRequest, buildUltimateBtReadRequest,
+  buildUltimateBtReportStateRequest, buildUltimateBtVersionRequest, parseUltimateBtDiagnostics,
+  parseUltimateBtResponse, parseUltimateBtVersion, ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_EXTENDED_SIZE,
+  ULTIMATE_BT_CHUNK_SIZE, type UltimateBtResponse, type UltimateBtTransportKind } from "./ultimate-bt.js";
+import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration } from "./ultimate-bt-config.js";
+
+/** Exclusive open PID 6007 HID interface; full reports include IDs. Exchange must
+ * ignore unmatched reports, enforce its timeout and reject on disconnect.
+ * Host owns device lifetime, mode switching, and keeping a matching input node open. */
+export interface UltimateBtHidTransport {
+  exchange(report: Uint8Array, accepts: (report: Uint8Array) => boolean, timeoutMs: number): Promise<Uint8Array>;
+  send(report: Uint8Array): Promise<void>;
+}
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+function equal(a: Uint8Array, b: Uint8Array): boolean { return a.length === b.length && a.every((byte, i) => byte === b[i]); }
+
+/** Serialized read-only configuration session. Do not share the HID handle. */
+export class UltimateBtSession {
+  private queue: Promise<void> = Promise.resolve();
+  private opened = false;
+  private reportsEnabled: boolean | undefined;
+  private exited = false;
+  constructor(private readonly io: UltimateBtHidTransport, readonly kind: UltimateBtTransportKind) {}
+  private serial<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(operation);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  private assertConnected(): void { if (this.exited) throw new Error("Session has exited"); }
+  private async response(request: Uint8Array, command: number, accepts: (r: UltimateBtResponse) => boolean): Promise<UltimateBtResponse> {
+    this.assertConnected();
+    const matches = (raw: Uint8Array) => { const r = parseUltimateBtResponse(raw); return r !== undefined && r.command === command && accepts(r); };
+    const raw = await this.io.exchange(request, matches, 700);
+    if (!matches(raw)) throw new Error("Unexpected configuration response");
+    return parseUltimateBtResponse(raw)!;
+  }
+  private async state(enabled: boolean): Promise<void> {
+    this.reportsEnabled = undefined;
+    await this.response(buildUltimateBtReportStateRequest(enabled), 7, r => r.data.length === 0);
+    this.reportsEnabled = enabled;
+  }
+  private async ensureOpen(): Promise<void> {
+    this.assertConnected();
+    if (this.opened) return;
+    await this.state(false);
+    if (this.kind === "receiver") { await pause(120); await this.state(true); }
+    this.opened = true;
+  }
+  identify() {
+    return this.serial(async () => {
+      this.assertConnected();
+      const raw = await this.io.exchange(buildUltimateBtVersionRequest(), r => r.length === 64 && r[0] === 2 && r[1] === 0x22, 700);
+      return parseUltimateBtVersion(raw, this.kind);
+    });
+  }
+  private async readBytes(total: number, deadline = Infinity): Promise<Uint8Array> {
+    const data = new Uint8Array(total);
+    for (let offset = 0; offset < total;) {
+      if (performance.now() >= deadline) throw new Error("Configuration read deadline expired");
+      const length = Math.min(ULTIMATE_BT_CHUNK_SIZE, total - offset);
+      const r = await this.response(buildUltimateBtReadRequest(this.kind, total, offset, length), 2,
+        r => r.offset === offset && r.total === total && r.data.length === length && (this.kind === "receiver" || r.crcValid));
+      data.set(r.data, offset); offset += length;
+    }
+    return data;
+  }
+  readConfiguration(options: { extended?: boolean } = {}) {
+    return this.serial(async () => {
+      if (options.extended && this.kind !== "wired") throw new Error("Extended receiver reads unsupported");
+      await this.ensureOpen();
+      const size = options.extended ? ULTIMATE_BT_EXTENDED_SIZE : ULTIMATE_BT_CONFIG_SIZE;
+      if (this.kind === "wired") {
+        if (this.reportsEnabled !== false) await this.state(false);
+        return parseUltimateBtConfiguration(await this.readBytes(size));
+      }
+      if (this.reportsEnabled !== true) await this.state(true);
+      // Receiver CRC is unreliable. Require initialized header and two matching snapshots.
+      // Delayed recovery is still experimental on Linux.
+      const deadline = performance.now() + 20000; let lastError: unknown;
+      do {
+        try {
+          parseUltimateBtConfigHeader(await this.readBytes(20, deadline));
+          const first = await this.readBytes(size, deadline), second = await this.readBytes(size, deadline);
+          const config = parseUltimateBtConfiguration(first);
+          if (!equal(first, second)) throw new Error("Receiver snapshots disagree");
+          return config;
+        } catch (error) { lastError = error; }
+        if (performance.now() >= deadline) break;
+        await pause(Math.min(800, Math.max(0, deadline - performance.now())));
+        if (performance.now() < deadline) await this.state(true);
+      } while (performance.now() < deadline);
+      throw new Error("Receiver did not provide a stable initialized configuration", { cause: lastError });
+    });
+  }
+  readDiagnostics() {
+    return this.serial(async () => {
+      await this.ensureOpen();
+      if (this.reportsEnabled !== false) await this.state(false);
+      return parseUltimateBtDiagnostics(await this.response(buildUltimateBtDiagnosticRequest(), 3,
+        r => r.data.length === (this.kind === "wired" ? 12 : 24) && (this.kind === "receiver" || r.crcValid)), this.kind);
+    });
+  }
+  /** Captured exit; host verifies re-enumeration and releases the handle. */
+  exit(): Promise<void> {
+    return this.serial(async () => {
+      if (this.exited) return;
+      try { await this.state(true); }
+      finally { await this.io.send(buildUltimateBtExitRequest()); this.exited = true; this.opened = false; }
+    });
+  }
+}

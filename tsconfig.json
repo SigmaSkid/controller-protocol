@@ -20,7 +20,8 @@
     "skipLibCheck": true,
     "paths": {
       "@openmouse/controller-protocol": ["./src/index.ts"],
-      "@openmouse/controller-protocol/sony": ["./src/sony/index.ts"]
+      "@openmouse/controller-protocol/sony": ["./src/sony/index.ts"],
+      "@openmouse/controller-protocol/8bitdo": ["./src/8bitdo/index.ts"]
     }
   },
   "include": ["src/**/*"],

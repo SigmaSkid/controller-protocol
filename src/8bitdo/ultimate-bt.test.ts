@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  buildUltimateBtReadRequest, buildUltimateBtReportStateRequest, buildUltimateBtDiagnosticRequest,
+  buildUltimateBtExitRequest, identifyUltimateBtDevice, parseUltimateBtResponse, parseUltimateBtDiagnostics,
+  parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
+  ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED,
+  UltimateBtSession, type UltimateBtHidTransport,
+} from "./index.js";
+const hex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
+// Captured wired diagnostic report, controller firmware 1.11.
+const idle = hex("0204040003000c001ba50c00000000000000000000207f80807f0000640000000000000000000000000000000000000000000000000000000000000000000000");
+// Version prefix from a capture; unused bytes deliberately zeroed.
+const version = new Uint8Array(64); version.set(hex("02226f00000022"));
+function syntheticRecord() {
+  const data = new Uint8Array(ULTIMATE_BT_CONFIG_SIZE), v = new DataView(data.buffer);
+  for (let i = 0; i < 3; i++) {
+    v.setUint32(i * 4, i === 0 ? ULTIMATE_BT_PROFILE_ENABLED : ULTIMATE_BT_PROFILE_DISABLED, true);
+    v.setUint32(224 + 84 * i, ULTIMATE_BT_PROFILE_ENABLED, true);
+  }
+  v.setUint16(16, 3, true); v.setUint16(18, 6, true);
+  v.setUint32(228 + 18 * 4, 0x1000, true); return data;
+}
+function reply(cmd: number, total: number, offset: number, data: Uint8Array) {
+  const out = new Uint8Array(64), v = new DataView(out.buffer); out.set([2, 4, 4, 0]);
+  v.setUint16(4, cmd, true); v.setUint16(6, data.length, true); v.setUint16(8, ultimateBtCrc16(data), true);
+  v.setUint32(10, total, true); v.setUint32(14, offset, true); out.set(data, 18); return out;
+}
+test("classifies tested product strings and distinguishes receiver from controller", () => {
+  assert.deepEqual(identifyUltimateBtDevice(0x2dc8, 0x3106, "8BitDo Ultimate Controller"), { transport: "wired", mode: "gamepad" });
+  assert.deepEqual(identifyUltimateBtDevice(0x2dc8, 0x6007, "Ultimate Wireless Controller"), { transport: "receiver", mode: "config" });
+  assert.deepEqual(identifyUltimateBtDevice(0x2dc8, 0x3109, "Ultimate Wireless Controller"), { transport: "receiver", mode: "idle" });
+  assert.equal(identifyUltimateBtDevice(0x2dc8, 0x3106, "Ultimate 2 Controller"), undefined);
+});
+test("matches captured request prefixes and MODBUS CRC", () => {
+  assert.equal(ultimateBtCrc16(new TextEncoder().encode("123456789")), 0x4b37);
+  assert.deepEqual(buildUltimateBtReadRequest("wired", 1652, 0, 45).slice(0, 19), hex("813e04020000002d0030cf7406000000000000"));
+  assert.deepEqual(buildUltimateBtReadRequest("receiver", 1652, 0, 45).slice(0, 19), hex("813e04020000002d005b4f7406000000000000"));
+  assert.deepEqual(buildUltimateBtReportStateRequest(true).slice(0, 7), hex("81110407000100"));
+  assert.deepEqual(buildUltimateBtDiagnosticRequest().slice(0, 7), hex("81110403001500"));
+  assert.deepEqual(buildUltimateBtExitRequest().slice(0, 5), hex("8105005102"));
+  assert.throws(() => buildUltimateBtReadRequest("wired", 1652, 1640, 45), RangeError);
+  assert.throws(() => buildUltimateBtReadRequest("receiver", 1940, 0, 45), RangeError);
+});
+test("decodes captured live response and rejects corrupt/truncated reports", () => {
+  assert.equal(parseUltimateBtVersion(version, "wired").firmware, 111);
+  assert.equal(parseUltimateBtVersion(version, "receiver").target, "receiver");
+  const d = parseUltimateBtDiagnostics(parseUltimateBtResponse(idle)!, "wired");
+  assert.equal(d.buttonMask, 0); assert.deepEqual(d.leftStick, { x: 127, y: 128 });
+  assert.equal(d.reportedBatteryPercent, 100);
+  const corrupt = idle.slice(); corrupt[20] ^= 1;
+  assert.throws(() => parseUltimateBtDiagnostics(parseUltimateBtResponse(corrupt)!, "wired"), RangeError);
+  assert.equal(parseUltimateBtResponse(idle.slice(0, 63)), undefined);
+  const wireless = reply(3, 24, 0, new Uint8Array(24)); wireless[28] = 100;
+  assert.equal(parseUltimateBtDiagnostics(parseUltimateBtResponse(wireless)!, "receiver").reportedBatteryPercent, undefined);
+});
+test("rejects erased record and preserves all unrelated bytes on paddle edit", () => {
+  assert.throws(() => parseUltimateBtConfiguration(new Uint8Array(1652).fill(255)), RangeError);
+  const data = syntheticRecord(); assert.equal(parseUltimateBtConfiguration(data).activeProfile, null);
+  assert.equal(parseUltimateBtConfiguration(data).profiles[0].mappings[18], 0x1000);
+  const edit = editUltimateBtMapping(data, 0, "P1", 0x2000);
+  assert.equal(parseUltimateBtConfiguration(edit).profiles[0].mappings[18], 0x2000);
+  assert.equal(parseUltimateBtConfiguration(data).profiles[0].mappings[18], 0x1000);
+  assert.deepEqual(editUltimateBtMapping(edit, 0, "P1", 0x1000), data);
+  assert.throws(() => editUltimateBtMapping(data, 1, "P1", 0), RangeError);
+  const extended = new Uint8Array(1940).fill(255); extended.set(data);
+  assert.equal(parseUltimateBtConfiguration(extended).extended.length, 288);
+  assert.deepEqual(editUltimateBtMapping(extended, 0, "P1", 0x2000).slice(1652), extended.slice(1652));
+});
+function fakeTransport(data: Uint8Array, receiver = false) {
+  const commands: number[] = []; let exitSent = false;
+  const io: UltimateBtHidTransport = {
+    async exchange(request, accepts) {
+      const v = new DataView(request.buffer, request.byteOffset, request.byteLength);
+      const cmd = v.getUint16(3, true), length = v.getUint16(7, true), total = v.getUint32(11, true), offset = v.getUint32(15, true);
+      commands.push(cmd);
+      const r = reply(cmd, total, offset, cmd === 2 ? data.slice(offset, offset + length) : new Uint8Array());
+      if (receiver && cmd === 2) r[8] ^= 255;
+      assert.equal(accepts(r), true); return r;
+    },
+    async send(request) { assert.deepEqual(request, buildUltimateBtExitRequest()); exitSent = true; },
+  };
+  return { io, commands, exited: () => exitSent };
+}
+test("wired session assembles 37 chunks and exits without writes", async () => {
+  const data = syntheticRecord(), mock = fakeTransport(data), session = new UltimateBtSession(mock.io, "wired");
+  assert.deepEqual((await session.readConfiguration()).raw, data);
+  await session.exit(); assert.equal(mock.commands.filter(c => c === 2).length, 37);
+  assert.ok(mock.commands.every(c => c === 2 || c === 7)); assert.equal(mock.exited(), true);
+  await assert.rejects(session.readConfiguration());
+});
+test("receiver requires two full matching initialized snapshots despite bad response CRC", async () => {
+  const data = syntheticRecord(), mock = fakeTransport(data, true);
+  assert.deepEqual((await new UltimateBtSession(mock.io, "receiver").readConfiguration()).raw, data);
+  assert.equal(mock.commands.filter(c => c === 2).length, 75);
+});
+test("wired session rejects mismatched offsets and CRCs from the transport", async () => {
+  for (const corruption of [8, 14]) {
+    const io: UltimateBtHidTransport = {
+      async exchange(request) {
+        const v = new DataView(request.buffer, request.byteOffset, request.byteLength), cmd = v.getUint16(3, true);
+        const r = reply(cmd, v.getUint32(11, true), v.getUint32(15, true), new Uint8Array(v.getUint16(7, true)));
+        if (cmd === 2) r[corruption] ^= 1; return r;
+      }, async send() {},
+    };
+    await assert.rejects(new UltimateBtSession(io, "wired").readConfiguration(), /Unexpected/);
+  }
+});
+test("mapping edits never mutate a Node Buffer input", () => {
+  const data = Buffer.from(syntheticRecord()), original = Buffer.from(data);
+  const edited = editUltimateBtMapping(data, 0, "P1", 0x2000);
+  assert.deepEqual(data, original);
+  assert.equal(parseUltimateBtConfiguration(edited).profiles[0].mappings[18], 0x2000);
+});

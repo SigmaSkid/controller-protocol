@@ -25,6 +25,10 @@
       "types": "./dist/sony/index.d.ts",
       "import": "./dist/sony/index.js"
     },
+    "./8bitdo": {
+      "types": "./dist/8bitdo/index.d.ts",
+      "import": "./dist/8bitdo/index.js"
+    },
     "./drivers": {
       "types": "./dist/drivers/index.d.ts",
       "import": "./dist/drivers/index.js"
