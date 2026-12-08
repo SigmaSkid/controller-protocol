@@ -12,10 +12,11 @@
 <body>
 <header><div><h1>8BitDo Ultimate Bluetooth</h1><p class="muted">Local configurator · original first-generation controller</p></div><div id="badge" aria-live="polite">Disconnected</div></header>
 <section class="stack">
-<div class="bar"><h2>Connection</h2><div class="actions"><button id="connect" class="primary">Connect controller</button><button id="authorize" hidden>Choose configuration device</button><button id="disconnect" disabled>Disconnect &amp; return to gamepad</button></div></div>
+<div class="bar"><h2>Connection</h2><div class="actions"><button id="connect" class="primary">Connect controller</button><button id="authorize" hidden>Choose configuration device</button><button id="disconnect" disabled>Disconnect &amp; return to gamepad</button><button id="recover">Recover gamepad mode</button></div></div>
 <select id="pad" aria-label="Select controller" hidden></select>
 <p id="status" role="status">Connect your controller via USB or its 2.4 GHz receiver, then select Connect controller.</p>
 <p id="deviceInfo" class="muted"></p>
+<small class="muted">Use Disconnect before closing the page. If the controller was left in configuration mode, Recover gamepad mode restores it without loading or writing profiles.</small>
 </section>
 <div id="workspace" hidden>
 <section class="stack">

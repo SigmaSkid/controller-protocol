@@ -46,3 +46,22 @@ export function makeTransport(d, record = () => {}) {
   }
   return { exchange, send, close };
 }
+
+/** Last-chance cleanup on confirmed page navigation. Do not await or close
+ * the HID handle immediately: either can prevent the exit from reaching USB
+ * before the browser destroys the document. No delivery guarantee exists.
+ * In-flight/uncertain persistent writes are never interrupted by an exit
+ * command; close the exchange transport to prevent further protocol writes.
+ */
+export function requestPageExit(device, transport, report, writeInFlight) {
+  transport?.close('Page is leaving');
+  if (writeInFlight || !device?.opened) return false;
+  try {
+    // Invoke sendReport synchronously, rather than scheduling a Promise chain.
+    // The rejection handler is best effort; the page may already be gone.
+    Promise.resolve(device.sendReport(report[0], report.slice(1))).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}

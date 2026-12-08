@@ -4,7 +4,7 @@ import {
   ULTIMATE_BT_PHYSICAL_BUTTONS, ULTIMATE_BT_BASIC_OUTPUT_CODES, ULTIMATE_BT_FEATURE_BITS,
   editUltimateBtProfiles, UltimateBtSession, buildUltimateBtExitRequest,
 } from '../dist/8bitdo/index.js';
-import { makeTransport } from './ultimate-bt-browser-transport.mjs';
+import { makeTransport, requestPageExit } from './ultimate-bt-browser-transport.mjs';
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -13,7 +13,7 @@ const records = [];
 let busy = false, device, session, io, snapshot, version, selected = 0;
 let drafts = new Map(), uncertain = false, testing = false, testTask;
 let discovery = false, awaitingHid = false, wantedKind, lastInventory = '';
-let backupSaved = false;
+let backupSaved = false, writeInFlight = false, leaving = false;
 function record(event, details = {}) {
   const entry = { t: Math.round(performance.now()*1000)/1000, event, ...details };
   records.push(entry);
@@ -62,6 +62,7 @@ function setBusyControls(){
   $('connect').disabled=busy||!!session||awaitingHid;
   $('authorize').hidden=!awaitingHid;
   $('authorize').disabled=busy;
+  $('recover').disabled=busy||!!session||!navigator.hid;
   $('disconnect').disabled=busy||(!session&&!awaitingHid&&!discovery);
   $('pad').disabled=busy;
   $('badge').textContent=busy?'Working…':session?'Configuration mode':awaitingHid?'Awaiting permission':'Disconnected';
@@ -80,7 +81,7 @@ function setBusyControls(){
     backupSaved?'Backup downloaded; confirm it was saved before applying.':'Edits are staged locally. Download a backup before applying.';
 }
 async function run(action){
-  if(busy)return;
+  if(busy||leaving)return;
   busy=true;setBusyControls();
   try{await action();}
   catch(e){record('error',{message:String(e)});status(String(e),'error');}
@@ -97,7 +98,7 @@ async function knock(p){
   record('knock_start',{id:p.id,kind:padKind(p)});
   try{
     for(let i=0;i<4;i++){
-      if(!present()||!document.hasFocus()||document.hidden)throw Error('Controller disconnected or tab lost focus.');
+      if(leaving||!present()||!document.hasFocus()||document.hidden)throw Error('Controller disconnected or tab lost focus.');
       const [strong,weak]=ULTIMATE_BT_RUMBLE_KNOCK[i];
       observe(actuator.playEffect('dual-rumble',{duration:1000,startDelay:0,strongMagnitude:strong*256/65535,weakMagnitude:weak*256/65535}),i+1);
       await sleep(16);
@@ -110,6 +111,7 @@ async function knock(p){
   // granted configuration HID interface or the exact config-mode gamepad ID.
   const deadline=performance.now()+6500;
   while(performance.now()<deadline){
+    if(leaving)throw Error('Page is closing.');
     const devices=await granted();
     const configPad=Array.from(navigator.getGamepads()??[]).some(x=>x?.connected &&
       /Vendor:\s*2dc8\s+Product:\s*6007\)/i.test(x.id) &&
@@ -153,7 +155,12 @@ async function authorize(){
 async function openConfig(d){
   const identity=configIdentity(d);
   if(!identity||!eligibleHid(d))throw Error('Unexpected configuration device.');
+  if(leaving)throw Error('Page is closing.');
   await d.open();
+  if(leaving){
+    requestPageExit(d,undefined,buildUltimateBtExitRequest(),false);
+    throw Error('Page is closing.');
+  }
   device=d;io=makeTransport(d,record);session=new UltimateBtSession(io,identity.transport);
   awaitingHid=false;discovery=false;uncertain=false;wantedKind=identity.transport;
   const current=session;
@@ -350,12 +357,14 @@ async function apply(){
   if(changes.some(e=>e.macros||e.features||e.name!==undefined)&&!confirm('Experimental fields are included. Their stored representation is based on independent protocol research, not hardware validation. Continue?'))return;
   if(!confirm('Confirm that the original backup was saved. Commit '+drafts.size+' change(s) to the controller? Keep this tab open and the controller connected.'))return;
   status('Writing and verifying configuration…');record('write_start',{changes});
+  writeInFlight=true;
   try{
     const updated=await current.writeProfileEdits(original.raw,changes);
     if(session!==current||!eq(expected,updated.raw))throw Error('Unexpected committed record.');
     snapshot=updated;drafts.clear();backupSaved=false;record('write_verified',{size:updated.raw.length});
     render();status('Saved to controller and verified by readback.','ok');
   }catch(e){uncertain=true;record('write_uncertain',{error:String(e)});throw e;}
+  finally{writeInFlight=false;}
 }
 function drawSample(d){
   for(const [side,stick] of [['left',d.leftStick],['right',d.rightStick]]){
@@ -392,24 +401,68 @@ function clearSession(){
   drafts.clear();backupSaved=false;uncertain=false;testing=false;awaitingHid=false;discovery=false;wantedKind=undefined;
   $('deviceInfo').textContent='';$('pad').hidden=true;
 }
-async function disconnect(){
-  if(drafts.size&&!confirm('Discard unapplied changes and disconnect?'))return;
-  await stopTest();
-  const d=device,s=session;
-  if(!s){
-    if(awaitingHid)status('Configuration mode may still be active. Reconnect the controller physically to restore normal operation.');
-    else status('Disconnected.');
-    clearSession();return;
-  }
+async function returnToGamepad(d,s,t){
   let sent=false;
   try{await s.exit();sent=true;record('exit_sent');}
   catch(e){
     record('exit_warning',{error:String(e)});
-    // Best-effort recovery of a dead exchange transport: the only command
-    // permitted here is the already validated fixed exit report.
-    if(d.opened){try{const r=buildUltimateBtExitRequest();await d.sendReport(r[0],r.slice(1));sent=true;record('exit_recovery_sent');}catch(error){record('exit_recovery_error',{error:String(error)});}}
-  }finally{io?.close('Session closed');if(d.opened)try{await d.close();}catch{};clearSession();}
-  status(sent?'Exit sent. Controller should return to normal gamepad mode.':'Exit could not be confirmed. Reconnect the controller physically. ',sent?'ok':'error');
+    // Recovery may bypass a dead exchange transport, but never send a
+    // configuration write or commit.
+    if(d.opened&&!leaving){
+      try{const r=buildUltimateBtExitRequest();await d.sendReport(r[0],r.slice(1));sent=true;record('exit_recovery_sent');}
+      catch(error){record('exit_recovery_error',{error:String(error)});}
+    }
+  }finally{
+    t?.close('Session closed');
+    if(d.opened&&!leaving)try{await d.close();}catch{}
+    if(device===d)clearSession();
+  }
+  return sent;
+}
+async function confirmGamepadReturn(kind,sent){
+  if(leaving)return;
+  // Gamepad privacy gating may hide the returned XInput interface, even
+  // when the USB transition succeeded. Do not equate that with failure.
+  const deadline=performance.now()+4000;
+  while(sent&&!leaving&&performance.now()<deadline){
+    if(supportedPads().some(p=>padKind(p)===kind)){
+      record('gamepad_return_observed',{kind});
+      status('Controller returned to normal gamepad mode.','ok');return;
+    }
+    await sleep(100);
+  }
+  if(leaving)return;
+  status(sent?'Exit sent. Normal gamepad mode not yet observed; test the controller or use Recover gamepad mode.':
+    'Exit could not be sent. Use Recover gamepad mode or reconnect physically.',sent?'':'error');
+}
+async function disconnect(){
+  if(drafts.size&&!confirm('Discard unapplied changes and disconnect?'))return;
+  await stopTest();
+  const d=device,s=session,t=io;
+  if(!s){
+    if(awaitingHid)status('Configuration mode may still be active. Select Recover gamepad mode to restore normal operation.');
+    else status('Disconnected.');
+    clearSession();return;
+  }
+  await confirmGamepadReturn(s.kind,await returnToGamepad(d,s,t));
+}
+async function recover(){
+  if(session)throw Error('Disconnect the current session first.');
+  if(!navigator.hid)throw Error('WebHID unavailable.');
+  // The explicit chooser also works when the origin has no prior grant.
+  // Never send a rumble handshake or write configuration during recovery.
+  const chosen=await navigator.hid.requestDevice({filters:[{vendorId:ULTIMATE_BT_VENDOR_ID,productId:ULTIMATE_BT_CONFIG_PID}]});
+  const matches=chosen.filter(d=>configIdentity(d));
+  if(matches.length!==1){status('Select exactly one Ultimate Bluetooth configuration device.');return;}
+  if(leaving)return;
+  const d=matches[0],identity=configIdentity(d);
+  await d.open();
+  if(leaving){requestPageExit(d,undefined,buildUltimateBtExitRequest(),false);return;}
+  device=d;io=makeTransport(d,record);session=new UltimateBtSession(io,identity.transport);
+  awaitingHid=false;discovery=false;wantedKind=identity.transport;
+  record('recovery_start',{kind:identity.transport});
+  status('Restoring normal gamepad mode…');
+  await confirmGamepadReturn(identity.transport,await returnToGamepad(d,session,io));
 }
 navigator.hid?.addEventListener('disconnect',e=>{
   if(e.device!==device)return;
@@ -418,6 +471,7 @@ navigator.hid?.addEventListener('disconnect',e=>{
 $('connect').onclick=()=>run(beginConnect);
 $('authorize').onclick=()=>run(authorize);
 $('disconnect').onclick=()=>run(disconnect);
+$('recover').onclick=()=>run(recover);
 $('reload').onclick=()=>run(async()=>{if(drafts.size&&!confirm('Discard pending changes and reload?'))return;await readProfiles();});
 $('discard').onclick=()=>{drafts.clear();render();};
 $('backup').onclick=backup;
@@ -425,7 +479,26 @@ $('apply').onclick=()=>run(apply);
 $('diagnostics').onclick=toggleTest;
 $('saveLog').onclick=()=>download(JSON.stringify(records,null,2),'ultimate-bt-local-'+Date.now()+'.json','application/json');
 window.addEventListener('beforeunload',event=>{
-  if(session||awaitingHid||busy){event.preventDefault();event.returnValue='';}
+  if(!leaving&&(session||awaitingHid||busy)){event.preventDefault();event.returnValue='';}
 });
+window.addEventListener('pagehide',()=>{
+  leaving=true;testing=false;
+  // Only after navigation is confirmed. Never exit on ordinary tab switches,
+  // and do not interleave an exit report with an in-flight persistent write.
+  // Closing the transport blocks any queued follow-up protocol reports.
+  requestPageExit(device,io,buildUltimateBtExitRequest(),writeInFlight||uncertain);
+});
+window.addEventListener('pageshow',event=>{
+  // A bfcache restoration cannot reuse a possibly exited HID session.
+  if(event.persisted&&leaving)location.reload();
+});
+async function noticeExistingConfig(){
+  try{
+    const found=await granted();
+    if(found.length&&!busy&&!session&&!awaitingHid&&!leaving)
+      status('A controller configuration interface is available. Connect to resume, or select Recover gamepad mode to exit.');
+  }catch{/* Permission or API unavailable; explicit recovery remains available. */}
+}
 record('environment',{webhid:!!navigator.hid,gamepad:!!navigator.getGamepads,secure:isSecureContext});
 setBusyControls();requestAnimationFrame(poll);
+if(navigator.hid)void noticeExistingConfig();
