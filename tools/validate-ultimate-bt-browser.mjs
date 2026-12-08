@@ -36,6 +36,9 @@ function padInfo(pad) {
 }
 function pads() { return Array.from(navigator.getGamepads?.() ?? []).filter(Boolean); }
 function selectedPad() { return pads().find(p => String(p.index) === $('pads').value); }
+let lastPadSignature = "";
+let lastActiveInput = "";
+let lastFocusSignature = "";
 function refreshPads() {
   const selected = $('pads').value, found = pads();
   $('pads').replaceChildren();
@@ -47,13 +50,45 @@ function refreshPads() {
   if (found.some(p => String(p.index) === selected)) $('pads').value = selected;
   $('padStatus').textContent = found.length ? JSON.stringify(padInfo(selectedPad() ?? found[0])) :
     'No visible gamepad. Press a button with this tab focused, then refresh.';
-  record('gamepads', { devices: found.map(padInfo) });
+  lastPadSignature = JSON.stringify(found.map(padInfo));
+  record('gamepads', { devices: found.map(padInfo), focused: document.hasFocus(), visibility: document.visibilityState });
   updateControls();
 }
 window.addEventListener('gamepadconnected', e => { record('gamepad_connected', padInfo(e.gamepad)); refreshPads(); });
 window.addEventListener('gamepaddisconnected', e => { record('gamepad_disconnected', padInfo(e.gamepad)); refreshPads(); });
 $('scan').onclick = refreshPads;
 $('pads').onchange = updateControls;
+
+// Keep Gamepad API sampling active while waiting for the browser's
+// gamepad-gesture privacy gate. Update the picker only when inventory changes.
+function pollGamepads() {
+  try {
+    const focus = { focused: document.hasFocus(), visibility: document.visibilityState,
+      userActivation: navigator.userActivation?.hasBeenActive,
+      policyAllowsGamepad: (document.permissionsPolicy ?? document.featurePolicy)?.allowsFeature?.('gamepad') };
+    const focusSignature = JSON.stringify(focus);
+    if (focusSignature !== lastFocusSignature) {
+      lastFocusSignature = focusSignature;
+      record('page_state', focus);
+    }
+    const found = pads();
+    const signature = JSON.stringify(found.map(padInfo));
+    if (signature !== lastPadSignature) refreshPads();
+    const active = found.map(p => ({ index: p.index,
+      buttons: p.buttons.flatMap((b, i) => b.pressed ? [i] : []),
+      moved: p.axes.some(a => Math.abs(a) > 0.25) }));
+    const activeSignature = JSON.stringify(active);
+    if (activeSignature !== lastActiveInput) {
+      lastActiveInput = activeSignature;
+      if (active.length) record('gamepad_activity', { devices: active });
+    }
+  } catch (error) {
+    record('gamepad_poll_error', { error: errorText(error) });
+    return; // Avoid an unbounded error log on a blocked API.
+  }
+  requestAnimationFrame(pollGamepads);
+}
+requestAnimationFrame(pollGamepads);
 
 async function knock() {
   if (session) throw new Error('Close the configuration session first');
