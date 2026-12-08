@@ -15,7 +15,7 @@ label { display: inline-block; }
 </head>
 <body>
 <h1>8BitDo Ultimate Bluetooth — browser test</h1>
-<p>Original Ultimate Bluetooth only. No Bridge, no persistent writes. Disconnect other controllers, connect via USB or 2.4 GHz, and press and hold a face button (A/B/X/Y) with this tab focused until the controller appears. Steam may remain running; close only competing configuration tools.</p>
+<p>Original Ultimate Bluetooth only. No Bridge. Read-only until an explicit, guarded P1 write is requested. Disconnect other controllers, connect via USB or 2.4 GHz, and press and hold a face button (A/B/X/Y) with this tab focused until the controller appears. Steam may remain running; close only competing configuration tools.</p>
 <section>
 <h2>1. Gamepad handshake</h2>
 <button id="scan">Refresh gamepads</button>
@@ -38,7 +38,15 @@ label { display: inline-block; }
 <p id="hidStatus">No device selected.</p>
 </section>
 <section>
-<h2>3. Results</h2>
+<h2>3. Persistent mapping test</h2>
+<p>Read profiles, download the original configuration, and verify that the backup was saved before enabling the write. This test only toggles profile 1 P1 between Xbox A and B. Reconnect and read again before restoring.</p>
+<p id="writeStatus">Read profiles first.</p>
+<button id="backup" disabled>Download configuration backup</button>
+<label><input id="backupConfirmed" type="checkbox" disabled> I saved the backup</label>
+<button id="write" disabled>Change P1 mapping</button>
+</section>
+<section>
+<h2>4. Results</h2>
 <button id="save">Save JSON log</button>
 <button id="clear">Clear visible log</button>
 <pre id="log" aria-live="polite"></pre>

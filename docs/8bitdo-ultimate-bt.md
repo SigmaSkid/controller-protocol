@@ -106,9 +106,10 @@ motor stops between individual values. Start with Linux exact 16-bit
 scaling and reset; alternative scaling and stop method are diagnostic controls.
 Gamepad disconnect alone is not proof; verify PID 6007 and choose the
 configuration HID interface in a separate user gesture. Read profiles,
-sample diagnostics, exit, and save the log. This tool performs no persistent
-writes. If the handshake fails, the separate native mode-switch script
+sample diagnostics, exit, and save the log. This tool is read-only by default; the separate guarded P1 write requires an explicit backup download and user confirmation. If the handshake fails, the separate native mode-switch script
 may be used solely to isolate WebHID access; it is not part of the desired
 browser driver. Browser timing, HID permissions and descriptor visibility
 are hardware-validation targets, not established support. If an exchange
 times out, reopen the device or reconnect physically before retrying.
+
+Browser validation on Linux Brave/Chromium 158 with receiver 1.04 passed gamepad discovery, one 16 ms exact-scaled dual-rumble handshake, PID 6007 selection, firmware query, receiver initialization, 111 configuration chunks (three 1652-byte reads), 89 live diagnostic samples and return to PID 3106. No native helper or Bridge was used for this session. Browser writes and wired browser operation remain to be tested. The browser test's P1 toggle uses the general writeProfileEdits API, requires a fresh session snapshot and explicit backup confirmation, and disables writes after an uncertain result. Verify persistence after physical reconnect and restore the original mapping.

@@ -14,13 +14,40 @@ function record(event, details = {}) {
   $('log').scrollTop = $('log').scrollHeight;
 }
 const errorText = error => String(error);
-let busy = false, device, session, transport;
+let busy = false, device, session, transport, snapshot, versionInfo;
+let writeFailed = false, backupRequested = false;
+function invalidateSnapshot() {
+  snapshot = undefined; backupRequested = false;
+  $('backupConfirmed').checked = false;
+}
+function writeEligible() {
+  return !!session && !!snapshot && !writeFailed &&
+    versionInfo?.firmware === (session.kind === 'wired' ? 111 : 104) &&
+    snapshot.gamepadMode === 3 && snapshot.profiles[0].state === 'enabled' &&
+    snapshot.profiles[0].sectionFlags.mapping === 0x20200911 &&
+    [0x1000, 0x2000].includes(snapshot.profiles[0].mappings[18]);
+}
+function downloadBytes(data, filename, mime) {
+  const blob = new Blob([data], { type: mime });
+  const url = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 const controls = ['scan', 'knock', 'choose', 'granted', 'read', 'diagnose', 'exit'];
 function updateControls() {
   for (const id of controls) $(id).disabled = busy ||
     (['choose', 'granted'].includes(id) && (!navigator.hid || !!session)) ||
     (['read', 'diagnose', 'exit'].includes(id) && !session) ||
     (id === 'knock' && (!!session || !selectedPad()?.vibrationActuator));
+  const eligible = writeEligible();
+  $('backup').disabled = busy || !eligible;
+  $('backupConfirmed').disabled = busy || !eligible || !backupRequested;
+  $('write').disabled = busy || !eligible || !backupRequested || !$('backupConfirmed').checked;
+  const code = snapshot?.profiles[0].mappings[18];
+  $('writeStatus').textContent = writeFailed ? 'Write outcome uncertain. Exit/reconnect and inspect before attempting another write.' :
+    snapshot ? 'Profile 1 P1: 0x' + code.toString(16) + (eligible ? ' (eligible for A/B toggle)' : ' (read-only)') :
+      'Read profiles first.';
+  $('write').textContent = eligible ? 'Change P1: ' + (code === 0x1000 ? 'B → A' : 'A → B') : 'Change P1 mapping';
 }
 async function run(action) {
   if (busy) return;
@@ -228,17 +255,56 @@ async function choose() {
   transport = makeTransport(d);
   session = new UltimateBtSession(transport, identity.transport);
   $('hidStatus').textContent = 'Opened ' + d.productName + ' (' + identity.transport + ')';
+  invalidateSnapshot(); writeFailed = false; versionInfo = undefined;
   const version = await session.identify();
+  if (device !== d) throw new Error('Device disconnected during identification');
+  versionInfo = version;
   record('firmware', version);
 }
 async function readProfiles() {
-  const config = await session.readConfiguration({
-    extended: session.kind === 'wired', receiverWindowsInit: session.kind === 'receiver',
+  invalidateSnapshot();
+  const current = session;
+  const config = await current.readConfiguration({
+    extended: current.kind === 'wired', receiverWindowsInit: current.kind === 'receiver',
   });
+  if (session !== current) throw new Error('Device disconnected during configuration read');
+  snapshot = config;
   record('configuration', { size: config.raw.length, activeProfile: config.activeProfile, gamepadMode: config.gamepadMode,
     profiles: config.profiles.map(p => ({ state: p.state, vibration: p.vibration, sticks: p.sticks,
       triggers: p.triggers, featureBits: p.featureBits, macroCount: p.macroCount,
       mappings: Object.fromEntries(ULTIMATE_BT_PHYSICAL_BUTTONS.map((b, i) => [b, p.mappings[i]])) })) });
+}
+function backupConfiguration() {
+  if (!writeEligible() || busy) return;
+  const filename = 'ultimate-bt-' + session.kind + '-backup-' + Date.now() + '.bin';
+  downloadBytes(snapshot.raw, filename, 'application/octet-stream');
+  backupRequested = true;
+  $('backupConfirmed').checked = false;
+  record('backup_requested', { filename, size: snapshot.raw.length });
+  updateControls();
+}
+async function writeP1() {
+  if (!writeEligible() || !backupRequested || !$('backupConfirmed').checked) throw new Error('Read and save a configuration backup first');
+  const current = session, original = snapshot;
+  const before = original.profiles[0].mappings[18], after = before === 0x1000 ? 0x2000 : 0x1000;
+  if (!confirm('Commit profile 1 P1 from ' + (before === 0x1000 ? 'Xbox B to A' : 'Xbox A to B') +
+      '? Keep the controller connected and this tab open.')) return;
+  // A fresh user-confirmed backup is required for every write.
+  invalidateSnapshot();
+  record('write_start', { profile: 1, button: 'P1', before, after, transport: current.kind });
+  try {
+    const updated = await current.writeProfileEdits(original.raw, [{ profile: 0,
+      mappings: { P1: after === 0x2000 ? 'A' : 'B' } }]);
+    if (session !== current) throw new Error('Device disconnected during write');
+    if (updated.profiles[0].mappings[18] !== after) throw new Error('Unexpected mapping after commit');
+    snapshot = updated;
+    record('write_verified', { before, after, size: updated.raw.length,
+      note: 'Staged and committed readback verified; reconnect to check persistence' });
+  } catch (error) {
+    writeFailed = true;
+    record('write_uncertain', { error: errorText(error) });
+    throw error;
+  }
 }
 async function diagnostics() {
   const until = performance.now() + 3000;
@@ -252,7 +318,8 @@ async function diagnostics() {
 function disconnected(d) {
   if (d !== device) return;
   transport?.close('Device disconnected');
-  session = device = transport = undefined;
+  session = device = transport = versionInfo = undefined;
+  invalidateSnapshot(); writeFailed = false;
   $('hidStatus').textContent = 'Device disconnected.';
   updateControls();
 }
@@ -279,14 +346,14 @@ $('knock').onclick = () => run(knock);
 $('choose').onclick = () => run(choose);
 $('granted').onclick = () => run(listGranted);
 $('read').onclick = () => run(readProfiles);
+$('backup').onclick = backupConfiguration;
+$('backupConfirmed').onchange = updateControls;
+$('write').onclick = () => run(writeP1);
 $('diagnose').onclick = () => run(diagnostics);
 $('exit').onclick = () => run(exit);
 $('clear').onclick = () => { $('log').textContent = ''; };
 $('save').onclick = () => {
-  const blob = new Blob([JSON.stringify(log, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob), a = document.createElement('a');
-  a.href = url; a.download = 'ultimate-bt-browser-' + Date.now() + '.json'; a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBytes(JSON.stringify(log, null, 2), 'ultimate-bt-browser-' + Date.now() + '.json', 'application/json');
 };
 record('environment', { secureContext: isSecureContext, webhid: !!navigator.hid,
   gamepadApi: !!navigator.getGamepads, userAgent: navigator.userAgent });
