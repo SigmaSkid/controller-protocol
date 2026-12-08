@@ -62,6 +62,7 @@ function setBusyControls(){
   $('connect').disabled=busy||!!session||awaitingHid;
   $('authorize').hidden=!awaitingHid;
   $('authorize').disabled=busy;
+  $('modeWarning').hidden=!(session||awaitingHid||(busy&&wantedKind));
   $('recover').disabled=busy||!!session||!navigator.hid;
   $('disconnect').disabled=busy||(!session&&!awaitingHid&&!discovery);
   $('pad').disabled=busy;

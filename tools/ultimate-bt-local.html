@@ -16,7 +16,8 @@
 <select id="pad" aria-label="Select controller" hidden></select>
 <p id="status" role="status">Connect your controller via USB or its 2.4 GHz receiver, then select Connect controller.</p>
 <p id="deviceInfo" class="muted"></p>
-<small class="muted">Use Disconnect before closing the page. If the controller was left in configuration mode, Recover gamepad mode restores it without loading or writing profiles.</small>
+<p id="modeWarning" class="warning" hidden><strong>Controller configuration mode</strong><br>Normal gamepad input is unavailable while the controller is in configuration mode. Use <strong>Disconnect &amp; return to gamepad</strong> before closing or reloading this page. Automatic cleanup on page exit is not guaranteed by the browser.</p>
+<small class="muted">Controller not responding after closing the configurator? Select <strong>Recover gamepad mode</strong>, or physically reconnect the controller or receiver if recovery fails.</small>
 </section>
 <div id="workspace" hidden>
 <section class="stack">
