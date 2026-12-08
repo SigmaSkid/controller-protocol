@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ultimate Bluetooth browser validation</title>
+<style>
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif }
+body { max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+section { border: 1px solid #8886; border-radius: 8px; padding: 1rem; margin: 1rem 0 }
+button, select, input { font: inherit; margin: .25rem; padding: .4rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28rem; overflow: auto; font-size: .85rem }
+label { display: inline-block; }
+</style>
+</head>
+<body>
+<h1>8BitDo Ultimate Bluetooth — browser test</h1>
+<p>Original Ultimate Bluetooth only. No Bridge, no persistent writes. Disconnect other controllers, close Steam and other driver software, connect via USB or 2.4 GHz, and press a controller button with this tab focused.</p>
+<section>
+<h2>1. Gamepad handshake</h2>
+<button id="scan">Refresh gamepads</button>
+<select id="pads" aria-label="Gamepad"></select>
+<p id="padStatus"></p>
+<label>Interval (ms) <input id="interval" type="number" min="8" max="40" value="16"></label>
+<label>Motor scaling <select id="scale"><option value="shift">Linux 16-bit exact (n × 256 / 65535)</option><option value="byte">Byte normalized (n / 255)</option></select></label>
+<label>Stop method <select id="stop"><option value="reset">Reset actuator</option><option value="zero">Zero-magnitude effect</option></select></label>
+<p><button id="knock">Send one handshake</button></p>
+<p>The handshake is successful only when the gamepad disappears and configuration PID 6007 becomes available. Gamepad disconnection by itself is not proof.</p>
+</section>
+<section>
+<h2>2. WebHID configuration</h2>
+<p>Select the configuration device after switching. This also works if you entered configuration mode using the native test script solely to isolate WebHID behavior.</p>
+<button id="choose">Choose configuration HID</button>
+<button id="granted">List granted configuration devices</button>
+<button id="read" disabled>Read profiles</button>
+<button id="diagnose" disabled>Sample inputs (3 s)</button>
+<button id="exit" disabled>Exit configuration mode</button>
+<p id="hidStatus">No device selected.</p>
+</section>
+<section>
+<h2>3. Results</h2>
+<button id="save">Save JSON log</button>
+<button id="clear">Clear visible log</button>
+<pre id="log" aria-live="polite"></pre>
+</section>
+<script type="module" src="./validate-ultimate-bt-browser.mjs"></script>
+</body></html>

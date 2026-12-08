@@ -94,3 +94,21 @@ Only with explicit `--extended --expect-p1 0x1000 --write-p1 0x2000` (or reverse
 ## Experimental receiver write validation
 
 Use `--receiver-windows-init --wired-reference FILE --expect-p1 0x1000 --write-p1 0x2000` on receiver firmware 1.04, with the original 1940-byte wired reference from the same controller. The validator compares the complete standard prefix except the volatile active slot. The session checks firmware, requires two matching snapshots at each stage, and does not commit if staged reads disagree. This stricter staging check passed receiver firmware 1.04, and the changed mapping was confirmed through direct wired configuration readback before restoration. Exit verification polls the USB port even if a report-state ACK was lost; successful re-enumeration does not establish that a failed write was safe.
+
+## Browser-native validation (no Bridge)
+
+Run `npm run build` and `python -m http.server 8765 --bind 127.0.0.1` from
+the repository root. Open http://localhost:8765/tools/validate-ultimate-bt-browser.html
+in Chromium. Use one controller, close competing software, press a gamepad
+button to expose it to the page, then send one handshake. The Gamepad API
+preempts longer dual-rumble effects at 16 ms intervals, avoiding automatic
+motor stops between individual values. Start with Linux exact 16-bit
+scaling and reset; alternative scaling and stop method are diagnostic controls.
+Gamepad disconnect alone is not proof; verify PID 6007 and choose the
+configuration HID interface in a separate user gesture. Read profiles,
+sample diagnostics, exit, and save the log. This tool performs no persistent
+writes. If the handshake fails, the separate native mode-switch script
+may be used solely to isolate WebHID access; it is not part of the desired
+browser driver. Browser timing, HID permissions and descriptor visibility
+are hardware-validation targets, not established support. If an exchange
+times out, reopen the device or reconnect physically before retrying.
