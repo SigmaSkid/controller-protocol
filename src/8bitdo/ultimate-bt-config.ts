@@ -109,8 +109,11 @@ export function isUltimateBtMappingOutputAllowed(button: UltimateBtPhysicalButto
 
 export interface UltimateBtRawRange { start: number; end: number }
 export interface UltimateBtProfileEdit {
-  /** Zero-based slot. Only enabled, initialized profiles may be edited. */
+  /** Zero-based slot. Ordinary edits require enabled, initialized profiles. */
   profile: number;
+  /** Reversible slot availability, not creation/deletion. Inactive slots
+   * only; enabling requires all standard sections already initialized. */
+  enabled?: boolean;
   mappings?: Partial<Record<UltimateBtPhysicalButton, UltimateBtMappingOutput>>;
   /** Vendor UI intensity levels 0 through 5, represented as floats 0..1. */
   vibration?: Partial<Record<"left" | "right", number>>;
@@ -139,13 +142,27 @@ function assertKeys(value: object, allowed: readonly string[]): void {
 export function editUltimateBtProfiles(data: Uint8Array, edits: readonly UltimateBtProfileEdit[]): Uint8Array {
   const config = parseUltimateBtConfiguration(data), v = view(config.raw);
   if (config.gamepadMode !== 3) throw new RangeError("Only Windows-mode profiles are supported");
+  const availabilitySlots = new Set<number>();
   for (const edit of edits) {
-    assertKeys(edit, ["profile", "mappings", "vibration", "sticks", "triggers", "features", "name", "copyFrom", "macros"]);
+    assertKeys(edit, ["profile", "enabled", "mappings", "vibration", "sticks", "triggers", "features", "name", "copyFrom", "macros"]);
     const i = edit.profile;
-    if (!Number.isInteger(i) || i < 0 || i > 2 || config.profiles[i].state !== "enabled") {
-      throw new RangeError("Profile is not enabled");
+    if (!Number.isInteger(i) || i < 0 || i > 2) throw new RangeError("Invalid profile slot");
+    const profile = config.profiles[i], flags = profile.sectionFlags;
+    if (edit.enabled !== undefined) {
+      if (typeof edit.enabled !== "boolean" || Object.keys(edit).some(k => k !== "profile" && k !== "enabled") ||
+          edits.filter(candidate => candidate.profile === i).length !== 1)
+        throw new RangeError("Change profile availability separately from other settings");
+      if (config.activeProfile === i) throw new RangeError("Switch away from the active profile before changing availability");
+      if (profile.state !== "enabled" && profile.state !== "disabled")
+        throw new RangeError("Uninitialized profile cannot be enabled");
+      if (Object.values(flags).some(flag => flag !== ULTIMATE_BT_PROFILE_ENABLED))
+        throw new RangeError("Profile sections are not initialized");
+      // Preserve every section and the opaque extension.
+      v.setUint32(i * 4, edit.enabled ? ULTIMATE_BT_PROFILE_ENABLED : ULTIMATE_BT_PROFILE_DISABLED, true);
+      availabilitySlots.add(i);
+      continue;
     }
-    const flags = config.profiles[i].sectionFlags;
+    if (profile.state !== "enabled") throw new RangeError("Profile is not enabled");
     const requireSection = (section: "mapping" | "vibration" | "sticks" | "triggers" | "features" | "macros") => {
       if (flags[section] !== ULTIMATE_BT_PROFILE_ENABLED) throw new RangeError("Profile section is not initialized");
     };
@@ -266,5 +283,7 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       }
     }
   }
+  if (availabilitySlots.size && ![0,4,8].some(offset => v.getUint32(offset,true) === ULTIMATE_BT_PROFILE_ENABLED))
+    throw new RangeError("Keep at least one profile enabled");
   return config.raw;
 }

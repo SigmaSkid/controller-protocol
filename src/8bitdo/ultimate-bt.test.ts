@@ -390,3 +390,26 @@ test("turbo modifiers are restricted to Star and the two rear paddles",()=>{
   assert.equal(isUltimateBtMappingOutputAllowed("B","autoTurbo"),false);
   assert.equal(isUltimateBtMappingOutputAllowed("B","A"),true);
 });
+
+test("inactive initialized profile availability is reversible and preserves all other bytes",()=>{
+  for(const length of [1652,1940]){
+    const data=new Uint8Array(length);data.set(syntheticRecord());data.fill(255,1652);
+    const v=new DataView(data.buffer);
+    v.setUint32(4,ULTIMATE_BT_PROFILE_ENABLED,true);v.setUint16(18,0,true);
+    for(const o of [128,160,184,208,308,868])v.setUint32(o,ULTIMATE_BT_PROFILE_ENABLED,true);
+    const disabled=editUltimateBtProfiles(data,[{profile:1,enabled:false}]);
+    assert.equal(parseUltimateBtConfiguration(disabled).profiles[1].state,"disabled");
+    for(let i=0;i<length;i++)if(i<4||i>=8)assert.equal(disabled[i],data[i]);
+    assert.deepEqual(editUltimateBtProfiles(disabled,[{profile:1,enabled:true}]),data);
+    assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,enabled:false}]),/active profile/);
+    assert.throws(()=>editUltimateBtProfiles(data,[{profile:1,enabled:false,name:"x"}]),/separately/);
+    assert.throws(()=>editUltimateBtProfiles(data,[{profile:2,enabled:true}]),/not initialized/);
+    v.setUint32(8,0xffffffff,true);
+    assert.throws(()=>editUltimateBtProfiles(data,[{profile:2,enabled:true}]),/Uninitialized/);
+  }
+});
+test("availability changes cannot disable every slot",()=>{
+  const data=syntheticRecord(),v=new DataView(data.buffer);
+  for(const o of [116,152,176,200,476])v.setUint32(o,ULTIMATE_BT_PROFILE_ENABLED,true);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,enabled:false}]),/at least one/);
+});
