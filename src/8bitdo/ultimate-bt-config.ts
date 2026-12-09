@@ -70,6 +70,34 @@ function decodeMacros(data: Uint8Array, offset: number) {
       })) };
   });
 }
+/** Read-only metadata from the wired record extension. Unknown flags
+ * remain raw numbers rather than being interpreted as initialized. The
+ * extended macro payloads live in separate flash sectors, not here. */
+function decodeExtendedProfile(data: Uint8Array, slot: number) {
+  if (data.length !== ULTIMATE_BT_EXTENDED_SIZE) return undefined;
+  const v = view(data);
+  const macro = ULTIMATE_BT_CONFIG_SIZE + slot * 88;
+  const motor = ULTIMATE_BT_CONFIG_SIZE + 264 + slot * 8;
+  const macroFlag = v.getUint32(macro, true);
+  const motorFlag = v.getUint32(motor, true);
+  return {
+    macros: {
+      flag: macroFlag, initialized: macroFlag === ULTIMATE_BT_PROFILE_ENABLED,
+      rawCount: data[macro + 4],
+      // FUN_0101ec64 selects the extended executor on the flag alone,
+      // including when the count is zero. Do not edit the standard table.
+      overridesStandard: macroFlag === ULTIMATE_BT_PROFILE_ENABLED,
+    },
+    vibration: {
+      flag: motorFlag, initialized: motorFlag === ULTIMATE_BT_PROFILE_ENABLED,
+      overridesStandard: motorFlag === ULTIMATE_BT_PROFILE_ENABLED,
+      left: { start: data[motor + 4], end: data[motor + 5] },
+      right: { start: data[motor + 6], end: data[motor + 7] },
+      suppressed: (v.getUint32(204 + slot * 8, true) & 0x8000) !== 0,
+    },
+  };
+}
+
 export function parseUltimateBtConfiguration(data: Uint8Array) {
   if (data.length !== ULTIMATE_BT_CONFIG_SIZE && data.length !== ULTIMATE_BT_EXTENDED_SIZE) throw new RangeError("Invalid configuration size");
   const header = parseUltimateBtConfigHeader(data), v = view(data);
@@ -77,6 +105,7 @@ export function parseUltimateBtConfiguration(data: Uint8Array) {
   const profiles = header.profileStates.map((profileState, i) => {
     const r = 116 + 12 * i, s = 152 + 8 * i, t = 176 + 8 * i, f = 200 + 8 * i, m = 224 + 84 * i, a = 476 + 392 * i;
     return { state: profileState, featureBits: v.getUint32(f + 4, true),
+      extension: decodeExtendedProfile(data, i),
       sectionFlags: { vibration: v.getUint32(r, true), sticks: v.getUint32(s, true), triggers: v.getUint32(t, true),
         features: v.getUint32(f, true), mapping: v.getUint32(m, true), macros: v.getUint32(a, true) },
       vibration: { left: v.getFloat32(r + 4, true), right: v.getFloat32(r + 8, true) },
@@ -188,6 +217,8 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       const source = edit.copyFrom;
       if (!Number.isInteger(source) || source < 0 || source > 2 || source === i ||
           config.profiles[source].state !== "enabled") throw new RangeError("Invalid source profile");
+      if (profile.extension?.vibration.overridesStandard || config.profiles[source].extension?.vibration.overridesStandard)
+        throw new RangeError("Cannot copy ordinary vibration settings when extended vibration takes precedence");
       // Copy only documented values, preserving the destination section flags.
       for (const [section, base, stride] of [
         ["vibration", 116, 12], ["sticks", 152, 8], ["triggers", 176, 8], ["mapping", 224, 84],
@@ -222,11 +253,8 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       const records = decodeMacros(config.raw, a);
       // Do not change unfamiliar layouts or active extended macros.
       // Extended records take precedence; only the wired record exposes them.
-      if (config.extended.length) {
-        const offset = 1652 + 88 * i;
-        if (v.getUint32(offset,true) === ULTIMATE_BT_PROFILE_ENABLED && config.raw[offset+4] !== 0 && config.raw[offset+4] !== 255)
-          throw new RangeError("Extended macro section is active; standard edits would be ignored");
-      }
+      if (profile.extension?.macros.overridesStandard)
+        throw new RangeError("Extended macro section takes precedence; standard edits would be ignored");
       const count = records.filter(r => r.trigger !== 0).length;
       if (config.raw[a + 4] !== count || records.some((r, n) => !r.valid ||
           (r.trigger === 0 && r.stepCount !== 0) || ((r.trigger !== 0) !== (n < count))))
@@ -276,6 +304,8 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       }
     }
     if (edit.vibration !== undefined) {
+      if (profile.extension?.vibration.overridesStandard)
+        throw new RangeError("Extended vibration section takes precedence; standard edits would be ignored");
       requireSection("vibration");
       assertKeys(edit.vibration, ["left", "right"]);
       for (const side of ["left", "right"] as const) {

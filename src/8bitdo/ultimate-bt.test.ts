@@ -440,3 +440,41 @@ test("wired standard macro writes refuse an active extended macro section",()=>{
   v.setUint32(1652,ULTIMATE_BT_PROFILE_ENABLED,true);data[1656]=1;
   assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[{timingIndex:50,keyMask:0,digitalJoy:0}]}}}]),/Extended macro/);
 });
+
+test("wired extension decoder distinguishes erased, initialized, and absent metadata",()=>{
+  const base=syntheticRecord();
+  assert.equal(parseUltimateBtConfiguration(base).profiles[0].extension,undefined);
+  const data=new Uint8Array(1940);data.set(base);data.fill(255,1652);
+  const v=new DataView(data.buffer);
+  const erased=parseUltimateBtConfiguration(data).profiles[0].extension!;
+  assert.equal(erased.macros.initialized,false);
+  assert.equal(erased.macros.rawCount,255);
+  assert.equal(erased.vibration.initialized,false);
+  v.setUint32(1652+88,ULTIMATE_BT_PROFILE_ENABLED,true);data[1652+88+4]=0;
+  v.setUint32(1916+8,ULTIMATE_BT_PROFILE_ENABLED,true);data.set([5,80,10,90],1916+8+4);
+  v.setUint32(212,0x8000,true);
+  const p=parseUltimateBtConfiguration(data).profiles[1].extension!;
+  assert.equal(p.macros.overridesStandard,true);
+  assert.equal(p.macros.rawCount,0);
+  assert.deepEqual(p.vibration.left,{start:5,end:80});
+  assert.deepEqual(p.vibration.right,{start:10,end:90});
+  assert.equal(p.vibration.suppressed,true);
+  assert.equal(parseUltimateBtConfiguration(data).profiles[0].extension!.vibration.initialized,false);
+});
+test("initialized empty extended macro section also blocks standard writes",()=>{
+  const data=new Uint8Array(1940);data.set(syntheticRecord());
+  const v=new DataView(data.buffer);
+  v.setUint32(476,ULTIMATE_BT_PROFILE_ENABLED,true);
+  v.setUint32(1652,ULTIMATE_BT_PROFILE_ENABLED,true);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[{timingIndex:50,keyMask:0,digitalJoy:0}]}}}]),/Extended macro/);
+});
+test("extended vibration overrides standard levels; unrelated edits preserve extension",()=>{
+  const data=new Uint8Array(1940);data.set(syntheticRecord());data.fill(255,1652);
+  const v=new DataView(data.buffer);
+  v.setUint32(116,ULTIMATE_BT_PROFILE_ENABLED,true);
+  v.setUint32(1916,ULTIMATE_BT_PROFILE_ENABLED,true);
+  data.set([5,80,10,90],1920);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,vibration:{left:3}}]),/Extended vibration/);
+  const next=editUltimateBtProfiles(data,[{profile:0,mappings:{P1:"A"}}]);
+  assert.deepEqual(next.slice(1652),data.slice(1652));
+});
