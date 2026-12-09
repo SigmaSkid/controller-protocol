@@ -71,6 +71,15 @@ function build(command: number, sub: number, data: Uint8Array, total: number, of
 export function buildUltimateBtReportStateRequest(enabled: boolean): Uint8Array {
   return build(7, enabled ? 1 : 0, new Uint8Array(), 0, 0, false);
 }
+/** Transient configuration-mode motor test. Command 8 overloads the two
+ * length bytes as motor magnitudes and subcommand as a duration. The
+ * Windows capture uses 1000 and sends a zero-motor report to stop.
+ * Restrict to the observed duration and bounded 8-bit motor values. */
+export function buildUltimateBtVibrationPreviewRequest(left: number, right: number): Uint8Array {
+  if (![left, right].every(n => Number.isInteger(n) && n >= 0 && n <= 255))
+    throw new RangeError("Invalid vibration preview magnitude");
+  return fixed([0x81, 0x11, 0x04, 0x08, 0x00, 0xe8, 0x03, left, right]);
+}
 export function buildUltimateBtDiagnosticRequest(): Uint8Array {
   return build(3, 0x15, new Uint8Array(), 0, 0, false);
 }

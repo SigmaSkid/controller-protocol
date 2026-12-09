@@ -1,7 +1,7 @@
 import { buildUltimateBtDiagnosticRequest, buildUltimateBtExitRequest, buildUltimateBtReadRequest,
   buildUltimateBtReportStateRequest, buildUltimateBtVersionRequest, parseUltimateBtDiagnostics,
   buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
-  buildUltimateBtWriteRequest, buildUltimateBtCommitRequest,
+  buildUltimateBtWriteRequest, buildUltimateBtCommitRequest, buildUltimateBtVibrationPreviewRequest,
   parseUltimateBtResponse, parseUltimateBtVersion, ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_EXTENDED_SIZE,
   ULTIMATE_BT_CHUNK_SIZE, type UltimateBtResponse, type UltimateBtTransportKind } from "./ultimate-bt.js";
 import { parseUltimateBtConfigHeader, parseUltimateBtConfiguration, editUltimateBtMapping,
@@ -234,6 +234,34 @@ export class UltimateBtSession {
       this.lastRead = next.slice();
       this.writeUncertain = false;
       return parseUltimateBtConfiguration(next);
+    });
+  }
+  /** Transient pulse, no configuration staging or commit. Duration is
+   * bounded by firmware even if the host disappears. Caller must have read
+   * an initialized Windows-mode record and identified supported firmware.
+   * Serialize the pulse and explicit stop with all other commands. */
+  previewVibration(leftLevel: number, rightLevel: number) {
+    return this.serial(async () => {
+      this.assertConnected();
+      if (this.writeUncertain || !this.lastRead ||
+          parseUltimateBtConfigHeader(this.lastRead).gamepadMode !== 3)
+        throw new Error("A stable Windows configuration session is required");
+      if (![leftLevel,rightLevel].every(n => Number.isInteger(n) && n >= 0 && n <= 5))
+        throw new RangeError("Invalid vibration preview level");
+      const versionRaw = await this.io.exchange(buildUltimateBtVersionRequest(),
+        r => r.length === 64 && r[0] === 2 && r[1] === 0x22, 700);
+      if (parseUltimateBtVersion(versionRaw, this.kind).firmware !== (this.kind === "wired" ? 111 : 104))
+        throw new Error("Unsupported vibration preview firmware");
+      const send = (left: number, right: number) => this.response(
+        buildUltimateBtVibrationPreviewRequest(left, right), 8, r => r.data.length === 0);
+      // Attempt explicit stop even when the start acknowledgement is lost.
+      // Firmware duration remains bounded if the transport is already dead.
+      try {
+        await send(leftLevel * 51, rightLevel * 51);
+        if (leftLevel || rightLevel) await pause(450);
+      } finally {
+        if (leftLevel || rightLevel) await send(0, 0);
+      }
     });
   }
   readDiagnostics() {
