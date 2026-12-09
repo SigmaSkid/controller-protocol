@@ -32,7 +32,25 @@ export const ULTIMATE_BT_FEATURE_BITS = {
   swapSticks: 0x10, swapTriggers: 0x80, swapLeftStickDpad: 0x100, disableDeadzone: 0x1000, fourWayDpad: 0x2000,
 } as const;
 export type UltimateBtFeature = keyof typeof ULTIMATE_BT_FEATURE_BITS;
+/** Standard macro step. keyMask is a 16-bit physical button combination
+ * (before profile remapping). digitalJoy packs four ternary axes, not
+ * proportional analog values: 1/2 = left Y min/max, 4/8 = left X
+ * min/max, 0x10/0x20 = right Y min/max, 0x40/0x80 = right X min/max.
+ * In firmware 1.11 any nonzero digitalJoy step enables axis replacement
+ * throughout the macro, including neutral steps. */
 export interface UltimateBtMacroStep { timingIndex: number; keyMask: number; digitalJoy: number }
+export const ULTIMATE_BT_MACRO_DIRECTIONS = {
+  neutral: 0, up: 1, down: 2, left: 4, right: 8,
+  upLeft: 5, upRight: 9, downLeft: 6, downRight: 10,
+} as const;
+export type UltimateBtMacroDirection = keyof typeof ULTIMATE_BT_MACRO_DIRECTIONS;
+export function isUltimateBtMacroStepSupported(step: UltimateBtMacroStep): boolean {
+  const {timingIndex,keyMask,digitalJoy}=step;
+  return Number.isInteger(timingIndex) && timingIndex >= 0 && timingIndex <= 0xffff &&
+    Number.isInteger(keyMask) && keyMask >= 0 && keyMask <= 0xffff &&
+    Number.isInteger(digitalJoy) && digitalJoy >= 0 && digitalJoy <= 0xff &&
+    [0x03,0x0c,0x30,0xc0].every(pair => (digitalJoy & pair) !== pair);
+}
 export interface UltimateBtMacro { trigger: number; steps: UltimateBtMacroStep[] }
 function decodeName(bytes: Uint8Array): string | null {
   if (bytes.every(b => b === 0xff)) return null;
@@ -128,7 +146,7 @@ export interface UltimateBtProfileEdit {
   /** Copy known editable standard sections from another initialized slot.
    * Does not copy the slot flag, name, macro data, or opaque extension. */
   copyFrom?: number;
-  /** Experimental digital-only macro records. Raw timing indices, not milliseconds. */
+  /** Experimental standard macros: combined digital buttons and full-deflection stick directions. Raw timing indices. */
   macros?: Partial<Record<0 | 1 | 2 | 3, UltimateBtMacro | null>>;
 }
 function assertKeys(value: object, allowed: readonly string[]): void {
@@ -202,7 +220,13 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       requireSection("macros"); assertKeys(edit.macros, ["0", "1", "2", "3"]);
       const a = 476 + 392 * i;
       const records = decodeMacros(config.raw, a);
-      // Do not change unfamiliar layouts or analog macros.
+      // Do not change unfamiliar layouts or active extended macros.
+      // Extended records take precedence; only the wired record exposes them.
+      if (config.extended.length) {
+        const offset = 1652 + 88 * i;
+        if (v.getUint32(offset,true) === ULTIMATE_BT_PROFILE_ENABLED && config.raw[offset+4] !== 0 && config.raw[offset+4] !== 255)
+          throw new RangeError("Extended macro section is active; standard edits would be ignored");
+      }
       const count = records.filter(r => r.trigger !== 0).length;
       if (config.raw[a + 4] !== count || records.some((r, n) => !r.valid ||
           (r.trigger === 0 && r.stepCount !== 0) || ((r.trigger !== 0) !== (n < count))))
@@ -211,24 +235,23 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       const triggers = [...digitalKeys, 0x02000000, 0x04000000];
       for (const [slot, macro] of Object.entries(edit.macros)) {
         const index = Number(slot), old = records[index], o = a + 8 + index * 96;
-        if (old.steps.some(s => s.digitalJoy !== 0 || (s.keyMask !== 0 && !digitalKeys.includes(s.keyMask as typeof digitalKeys[number]))) ||
-            (old.trigger !== 0 && !triggers.includes(old.trigger))) throw new RangeError("Cannot replace unfamiliar or analog macro");
+        if (old.steps.some(s => !isUltimateBtMacroStepSupported(s)) ||
+            (old.trigger !== 0 && !triggers.includes(old.trigger))) throw new RangeError("Cannot replace unfamiliar macro");
         if (macro === null) {
           v.setUint32(o, 0, true); config.raw[o + 94] = 0;
           continue;
         }
         assertKeys(macro, ["trigger", "steps"]);
         if (!triggers.includes(macro.trigger) || !Array.isArray(macro.steps) || macro.steps.length < 1 || macro.steps.length > 18)
-          throw new RangeError("Invalid digital macro");
+          throw new RangeError("Invalid standard macro");
         v.setUint32(o, macro.trigger, true);
         macro.steps.forEach((s, n) => {
           assertKeys(s, ["timingIndex", "keyMask", "digitalJoy"]);
-          if (!Number.isInteger(s.timingIndex) || s.timingIndex < 0 || s.timingIndex > 0xffff ||
-              (s.keyMask !== 0 && !digitalKeys.includes(s.keyMask as typeof digitalKeys[number])) || s.digitalJoy !== 0)
-            throw new RangeError("Unsupported digital macro step");
+          if (!isUltimateBtMacroStepSupported(s))
+            throw new RangeError("Unsupported standard macro step");
           v.setUint16(o + 4 + 2 * n, s.timingIndex, true);
           v.setUint16(o + 40 + 2 * n, s.keyMask, true);
-          config.raw[o + 76 + n] = 0;
+          config.raw[o + 76 + n] = s.digitalJoy;
         });
         config.raw[o + 94] = macro.steps.length;
         // Inactive step storage and padding are deliberately preserved.

@@ -7,6 +7,7 @@ import {
   buildUltimateBtWriteRequest, buildUltimateBtCommitRequest, editUltimateBtProfiles,
   parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
   ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED, ULTIMATE_BT_FEATURE_BITS, isUltimateBtMappingOutputAllowed,
+  ULTIMATE_BT_MACRO_DIRECTIONS, isUltimateBtMacroStepSupported,
   UltimateBtSession, type UltimateBtHidTransport,
 } from "./index.js";
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
@@ -324,7 +325,7 @@ test("experimental digital macro encoding preserves inactive steps and padding",
   const removed=editUltimateBtProfiles(updated,[{profile:0,macros:{0:null}}]);
   assert.equal(parseUltimateBtConfiguration(removed).profiles[0].macroCount,0);
   assert.equal(new DataView(removed.buffer).getUint16(488,true),50);
-  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:1}]}}}]),RangeError);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[{timingIndex:50,keyMask:0x1000,digitalJoy:3}]}}}]),RangeError);
   assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[]}}}]),RangeError);
 });
 test("copy initialized profile ordinary sections only",()=>{
@@ -412,4 +413,30 @@ test("availability changes cannot disable every slot",()=>{
   const data=syntheticRecord(),v=new DataView(data.buffer);
   for(const o of [116,152,176,200,476])v.setUint32(o,ULTIMATE_BT_PROFILE_ENABLED,true);
   assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,enabled:false}]),/at least one/);
+});
+
+test("standard macros encode simultaneous buttons and independent stick directions",()=>{
+  const data=syntheticRecord(),v=new DataView(data.buffer);
+  v.setUint32(476,ULTIMATE_BT_PROFILE_ENABLED,true);
+  const steps=[
+    {timingIndex:500,keyMask:0x2000|0x1000|0x400,digitalJoy:ULTIMATE_BT_MACRO_DIRECTIONS.upRight|(ULTIMATE_BT_MACRO_DIRECTIONS.downLeft<<4)},
+    {timingIndex:100,keyMask:0,digitalJoy:0},
+  ];
+  const updated=editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:0x02000000,steps}}}]);
+  assert.deepEqual(parseUltimateBtConfiguration(updated).profiles[0].macros[0].steps,steps);
+  assert.equal(new DataView(updated.buffer).getUint16(524,true),0x3400);
+  assert.equal(updated[560],0x69);
+  const changed=editUltimateBtProfiles(updated,[{profile:0,macros:{0:{trigger:0x02000000,steps:[{...steps[0],digitalJoy:0x18}]}}}]);
+  assert.equal(parseUltimateBtConfiguration(changed).profiles[0].macros[0].steps[0].digitalJoy,0x18);
+  for(const left of Object.values(ULTIMATE_BT_MACRO_DIRECTIONS))for(const right of Object.values(ULTIMATE_BT_MACRO_DIRECTIONS))
+    assert.ok(isUltimateBtMacroStepSupported({timingIndex:1,keyMask:0xffff,digitalJoy:left|(right<<4)}));
+  for(const bad of [3,12,48,192,-1,256,1.5])
+    assert.equal(isUltimateBtMacroStepSupported({timingIndex:1,keyMask:0,digitalJoy:bad}),false);
+  assert.equal(isUltimateBtMacroStepSupported({timingIndex:1,keyMask:0x10000,digitalJoy:0}),false);
+});
+test("wired standard macro writes refuse an active extended macro section",()=>{
+  const data=new Uint8Array(1940);data.set(syntheticRecord());
+  const v=new DataView(data.buffer);v.setUint32(476,ULTIMATE_BT_PROFILE_ENABLED,true);
+  v.setUint32(1652,ULTIMATE_BT_PROFILE_ENABLED,true);data[1656]=1;
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,macros:{0:{trigger:1,steps:[{timingIndex:50,keyMask:0,digitalJoy:0}]}}}]),/Extended macro/);
 });
