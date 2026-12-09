@@ -6,7 +6,7 @@ import {
   buildUltimateBtReceiverWindowsModeRequest, parseUltimateBtReceiverModeStatus,
   buildUltimateBtWriteRequest, buildUltimateBtCommitRequest, editUltimateBtProfiles,
   parseUltimateBtVersion, ultimateBtCrc16, parseUltimateBtConfiguration, editUltimateBtMapping,
-  ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED, ULTIMATE_BT_FEATURE_BITS,
+  ULTIMATE_BT_CONFIG_SIZE, ULTIMATE_BT_PROFILE_ENABLED, ULTIMATE_BT_PROFILE_DISABLED, ULTIMATE_BT_FEATURE_BITS, isUltimateBtMappingOutputAllowed,
   UltimateBtSession, type UltimateBtHidTransport,
 } from "./index.js";
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
@@ -357,4 +357,36 @@ test("receiver battery candidate is separate from verified telemetry",()=>{
   const dense=editUltimateBtProfiles(data,[{profile:0,macros:{0:macro,1:{...macro,trigger:0x1000}}}]);
   assert.throws(()=>editUltimateBtProfiles(dense,[{profile:0,macros:{0:null}}]),/contiguous/);
   assert.equal(parseUltimateBtConfiguration(editUltimateBtProfiles(dense,[{profile:0,macros:{1:null}}])).profiles[0].macroCount,1);
+});
+
+test("disable deadzone changes only its own flag and preserves analog endpoints and extension", () => {
+  for (const length of [1652,1940]) {
+    const data=new Uint8Array(length);data.set(syntheticRecord());
+    data.fill(0xff,1652);
+    const v=new DataView(data.buffer);
+    v.setUint32(4,ULTIMATE_BT_PROFILE_ENABLED,true);
+    v.setUint32(208,ULTIMATE_BT_PROFILE_ENABLED,true);
+    v.setUint32(212,0x80002080,true);
+    data.set([5,116,7,128],164);
+    const updated=editUltimateBtProfiles(data,[{profile:1,features:{disableDeadzone:true}}]);
+    assert.equal(parseUltimateBtConfiguration(updated).profiles[1].featureBits,0x80003080);
+    for(let i=0;i<length;i++) assert.equal(updated[i],data[i]^(i===213?0x10:0));
+    assert.deepEqual(editUltimateBtProfiles(updated,[{profile:1,features:{disableDeadzone:false}}]),data);
+    assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,features:{disableDeadzone:true}}]),/not initialized/);
+  }
+});
+test("turbo modifiers are restricted to Star and the two rear paddles",()=>{
+  const data=syntheticRecord();
+  const updated=editUltimateBtProfiles(data,[{profile:0,mappings:{star:"turbo",P1:"autoTurbo",P2:"turbo"}}]);
+  const p=parseUltimateBtConfiguration(updated).profiles[0];
+  assert.equal(p.mappings[12],0x00800000);
+  assert.equal(p.mappings[18],0x01000000);
+  assert.equal(p.mappings[19],0x00800000);
+  for(let i=0;i<data.length;i++) if(![12,18,19].some(n=>i>=228+n*4&&i<232+n*4))assert.equal(updated[i],data[i]);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,mappings:{A:"turbo"}}]),/Unsupported mapping/);
+  assert.throws(()=>editUltimateBtProfiles(data,[{profile:0,mappings:{L3:"autoTurbo"}}]),/Unsupported mapping/);
+  assert.equal(isUltimateBtMappingOutputAllowed("star","turbo"),true);
+  assert.equal(isUltimateBtMappingOutputAllowed("P2","autoTurbo"),true);
+  assert.equal(isUltimateBtMappingOutputAllowed("B","autoTurbo"),false);
+  assert.equal(isUltimateBtMappingOutputAllowed("B","A"),true);
 });

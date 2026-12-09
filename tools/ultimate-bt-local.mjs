@@ -2,6 +2,7 @@ import {
   identifyUltimateBtDevice, ULTIMATE_BT_VENDOR_ID, ULTIMATE_BT_CONFIG_PID,
   ULTIMATE_BT_RUMBLE_KNOCK, ULTIMATE_BT_PROFILE_ENABLED,
   ULTIMATE_BT_PHYSICAL_BUTTONS, ULTIMATE_BT_BASIC_OUTPUT_CODES, ULTIMATE_BT_FEATURE_BITS,
+  ULTIMATE_BT_MAPPING_OUTPUT_CODES, isUltimateBtMappingOutputAllowed,
   editUltimateBtProfiles, UltimateBtSession, buildUltimateBtExitRequest,
 } from '../dist/8bitdo/index.js';
 import { makeTransport, requestPageExit } from './ultimate-bt-browser-transport.mjs';
@@ -190,6 +191,8 @@ async function readProfiles(){
 }
 const outputNames={none:'Disabled',plus:'Start',minus:'Back',L:'LB',R:'RB',ZL:'LT',ZR:'RT',L3:'LS click',R3:'RS click',menu:'Menu',home:'Home'};
 const outputs=Object.entries(ULTIMATE_BT_BASIC_OUTPUT_CODES);
+const mappingOutputs=button=>Object.entries(ULTIMATE_BT_MAPPING_OUTPUT_CODES).filter(([name])=>isUltimateBtMappingOutputAllowed(button,name));
+const mappingName=name=>name==="turbo"?"Turbo modifier":name==="autoTurbo"?"Auto-turbo modifier":outputNames[name]??name;
 const hex=n=>'0x'+n.toString(16).padStart(8,'0');
 function draftKey(section,field){return selected+':'+section+':'+field;}
 function stage(section,field,value,original){
@@ -211,10 +214,10 @@ function render(){
   $('profileInfo').textContent=p.state==='enabled'?'Editing stored slot '+(selected+1)+(snapshot.activeProfile===selected?' · active on device':' · not currently active'):'This slot is '+p.state+' and cannot be edited.';
   const available=section=>writable()&&p.state==='enabled'&&p.sectionFlags[section]===ULTIMATE_BT_PROFILE_ENABLED;
   $('mappings').replaceChildren(...ULTIMATE_BT_PHYSICAL_BUTTONS.map((button,i)=>{
-    const original=p.mappings[i], known=outputs.find(([,code])=>code===original)?.[0];
+    const original=p.mappings[i], choices=mappingOutputs(button), known=choices.find(([,code])=>code===original)?.[0];
     const s=document.createElement('select');
     if(!known)s.add(new Option('Preserve '+hex(original),'',true,true));
-    for(const [name] of outputs)s.add(new Option(outputNames[name]??name,name));
+    for(const [name] of choices)s.add(new Option(mappingName(name),name));
     s.value=valueOf('mappings',button,known??'');
     s.disabled=!available('mapping');
     s.onchange=()=>stage('mappings',button,s.value,known??'');
@@ -244,7 +247,7 @@ function render(){
       r.append(label('Start',inputs[0]),label('End',inputs[1]));const h=document.createElement('h3');h.textContent=side+' '+(section==='sticks'?'stick':'trigger');t.append(h,r);return t;
     }));
   }
-  const features = {invertLeftX:'Invert left stick X',invertLeftY:'Invert left stick Y',invertRightX:'Invert right stick X',invertRightY:'Invert right stick Y',swapSticks:'Swap sticks',swapTriggers:'Swap triggers',swapLeftStickDpad:'Swap left stick / D-pad',fourWayDpad:'Four-way D-pad'};
+  const features = {invertLeftX:'Invert left stick X',invertLeftY:'Invert left stick Y',invertRightX:'Invert right stick X',invertRightY:'Invert right stick Y',swapSticks:'Swap sticks',swapTriggers:'Swap triggers',swapLeftStickDpad:'Swap left stick / D-pad',disableDeadzone:'Disable deadzone',fourWayDpad:'Four-way D-pad'};
   $('features').replaceChildren(...Object.entries(ULTIMATE_BT_FEATURE_BITS).map(([key,bit])=>{
     const t=tile(),i=document.createElement('input');i.type='checkbox';
     const original=!!(p.featureBits&bit);i.checked=valueOf('features',key,original);i.disabled=!available('features');

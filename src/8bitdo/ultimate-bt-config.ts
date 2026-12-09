@@ -24,11 +24,12 @@ export function parseUltimateBtConfigHeader(data: Uint8Array) {
   return { profileStates, storedChecksum: v.getUint32(12, true), gamepadMode, rawSlot,
     activeProfile: rawSlot < 3 ? rawSlot : null };
 }
-/** Candidate flag meanings from independent protocol research; preserve other bits.
- * 0x1000 polarity remains unverified, so it is intentionally not writable. */
+/** Profile feature flags. 0x1000 is confirmed in controller 1.11's
+ * axis scaling and radial processing routines; it reduces, not eliminates,
+ * the built-in Windows-mode deadzone. Preserve all unrelated bits. */
 export const ULTIMATE_BT_FEATURE_BITS = {
   invertLeftX: 1, invertLeftY: 2, invertRightX: 4, invertRightY: 8,
-  swapSticks: 0x10, swapTriggers: 0x80, swapLeftStickDpad: 0x100, fourWayDpad: 0x2000,
+  swapSticks: 0x10, swapTriggers: 0x80, swapLeftStickDpad: 0x100, disableDeadzone: 0x1000, fourWayDpad: 0x2000,
 } as const;
 export type UltimateBtFeature = keyof typeof ULTIMATE_BT_FEATURE_BITS;
 export interface UltimateBtMacroStep { timingIndex: number; keyMask: number; digitalJoy: number }
@@ -83,8 +84,8 @@ export function editUltimateBtMapping(data: Uint8Array, profile: number, button:
 }
 
 /** Ordinary Xbox-position output codes. Physical face buttons retain the
- * Nintendo labels used by ULTIMATE_BT_PHYSICAL_BUTTONS. Turbo, combined
- * outputs and macro triggers are deliberately not exposed by this editor. */
+ * Nintendo labels used by ULTIMATE_BT_PHYSICAL_BUTTONS. Special modifiers
+ * are separate from ordinary output codes and macro step codes. */
 export const ULTIMATE_BT_BASIC_OUTPUT_CODES = {
   none: 0, plus: 1, L3: 2, R3: 4, minus: 8, X: 0x10, Y: 0x20,
   right: 0x40, left: 0x80, down: 0x100, up: 0x200,
@@ -93,11 +94,24 @@ export const ULTIMATE_BT_BASIC_OUTPUT_CODES = {
 } as const;
 export type UltimateBtBasicOutput = keyof typeof ULTIMATE_BT_BASIC_OUTPUT_CODES;
 
+/** Firmware 1.11 checks these exact mapping values at Star/P1/P2 only
+ * (0x0101e844, 0x0101e8c8, 0x01023c74, 0x01027328).
+ * These are modifier commands, not repeated A/B/etc. output assignments.
+ * Playback behavior remains experimental. */
+export const ULTIMATE_BT_MODIFIER_OUTPUT_CODES = { turbo: 0x00800000, autoTurbo: 0x01000000 } as const;
+export const ULTIMATE_BT_MAPPING_OUTPUT_CODES = { ...ULTIMATE_BT_BASIC_OUTPUT_CODES, ...ULTIMATE_BT_MODIFIER_OUTPUT_CODES } as const;
+export type UltimateBtMappingOutput = keyof typeof ULTIMATE_BT_MAPPING_OUTPUT_CODES;
+export function isUltimateBtMappingOutputAllowed(button: UltimateBtPhysicalButton, output: string): output is UltimateBtMappingOutput {
+  return ULTIMATE_BT_PHYSICAL_BUTTONS.includes(button) &&
+    (Object.hasOwn(ULTIMATE_BT_BASIC_OUTPUT_CODES, output) ||
+      (Object.hasOwn(ULTIMATE_BT_MODIFIER_OUTPUT_CODES, output) && (button === "star" || button === "P1" || button === "P2")));
+}
+
 export interface UltimateBtRawRange { start: number; end: number }
 export interface UltimateBtProfileEdit {
   /** Zero-based slot. Only enabled, initialized profiles may be edited. */
   profile: number;
-  mappings?: Partial<Record<UltimateBtPhysicalButton, UltimateBtBasicOutput>>;
+  mappings?: Partial<Record<UltimateBtPhysicalButton, UltimateBtMappingOutput>>;
   /** Vendor UI intensity levels 0 through 5, represented as floats 0..1. */
   vibration?: Partial<Record<"left" | "right", number>>;
   /** Native firmware units (0..128), not percentages. */
@@ -215,9 +229,10 @@ export function editUltimateBtProfiles(data: Uint8Array, edits: readonly Ultimat
       requireSection("mapping");
       assertKeys(edit.mappings, ULTIMATE_BT_PHYSICAL_BUTTONS);
       for (const [button, code] of Object.entries(edit.mappings)) {
-        if (!Object.hasOwn(ULTIMATE_BT_BASIC_OUTPUT_CODES, code)) throw new RangeError("Unsupported mapping output");
-        v.setUint32(228 + 84 * i + 4 * ULTIMATE_BT_PHYSICAL_BUTTONS.indexOf(button as UltimateBtPhysicalButton),
-          ULTIMATE_BT_BASIC_OUTPUT_CODES[code], true);
+        const physical = button as UltimateBtPhysicalButton;
+        if (!isUltimateBtMappingOutputAllowed(physical, code)) throw new RangeError("Unsupported mapping output for this button");
+        v.setUint32(228 + 84 * i + 4 * ULTIMATE_BT_PHYSICAL_BUTTONS.indexOf(physical),
+          ULTIMATE_BT_MAPPING_OUTPUT_CODES[code], true);
       }
     }
     if (edit.vibration !== undefined) {
